@@ -23,7 +23,7 @@ pub struct Settings {
     pub ping_timeout_ms: u64,
     /// Set the terminal title to the host while connected.
     pub set_terminal_title: bool,
-    /// Interface language: `auto` (system locale), `en` or `ru`.
+    /// Interface language: `auto` (system locale) or a locale code (`en`, `ru`, …).
     pub language: String,
     /// Per-theme color overrides, e.g. `accent = "#7aa2f7"`.
     pub colors: std::collections::BTreeMap<String, String>,

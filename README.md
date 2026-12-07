@@ -85,19 +85,50 @@ Press `?` inside sshelf for all keys. The common ones:
 In forms: `Tab`/`↑↓` move between fields, `Ctrl+←/→` switch tabs, `Ctrl+S`
 saves, `Esc` cancels.
 
-## Language / Язык
+## Language
 
-The interface is available in English and Russian. sshelf picks the language
-from the system locale (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`, then the
-OS setting). An unsupported locale falls back to English. To force one:
+The interface ships in English and Russian. sshelf picks the language from
+the system locale (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`, then the OS
+setting). A language without a translation falls back to English. To force
+one:
 
 ```sh
 sshelf --lang ru            # or: language = "ru" in config.toml
 ```
 
-Интерфейс есть на английском и русском. Язык берётся из системной локали;
-если язык не поддерживается, используется английский. Выбрать вручную:
-`--lang ru|en|auto` или `language = "ru"` в `config.toml`.
+## Translating
+
+Each language is one TOML file named after its locale code: `locales/en.toml`,
+`locales/ru.toml`. `en.toml` is the reference and lists every key.
+
+1. Copy `locales/en.toml` to `locales/<code>.toml`. Use the language code
+   (`de`, `fr`), or language plus region (`pt_br`) when the region matters.
+   `pt_BR.UTF-8` matches `pt_br.toml` first, then `pt.toml`.
+2. In `[meta]`, set `name` and choose a `plural` rule:
+
+   | Rule | Forms per noun | Languages |
+   |---|---|---|
+   | `one_other` | 2: one, other | English, German, Spanish, Italian, Dutch… |
+   | `french` | 2: one (0 and 1), other | French, Brazilian Portuguese |
+   | `east_slavic` | 3: one, few, many | Russian, Ukrainian, Belarusian |
+   | `polish` | 3: one, few, many | Polish |
+   | `czech` | 3: one, few, other | Czech, Slovak |
+   | `none` | 1 | Chinese, Japanese, Korean, Turkish… |
+
+3. Translate the `[nouns]`, giving as many forms as the rule needs, and the
+   `[strings]`. Keep every `{}` placeholder; they are filled in order. Keep
+   leading and trailing spaces where the English has them. Do not translate
+   ssh option names (`HostName`, `ProxyJump`…) or key names (`Enter`, `Ctrl+S`).
+4. Run `cargo test`. It fails on unknown keys, missing strings, a changed
+   number of placeholders, or nouns with the wrong number of forms. Then
+   check the result with `cargo run -- --lang <code> -F tests/fixtures/demo/config`.
+
+Files in `locales/` are built into the binary; nothing else needs changing.
+
+To try a translation without rebuilding, put the file in
+`$XDG_CONFIG_HOME/sshelf/locales/<code>.toml`. A file there also overrides
+a built-in language of the same code. Missing strings fall back to English,
+and the first problem found is shown in the status bar.
 
 ## Files
 
@@ -106,10 +137,11 @@ sshelf --lang ru            # or: language = "ru" in config.toml
 | `$XDG_CONFIG_HOME/sshelf/config.toml` | settings (see below) |
 | `$XDG_DATA_HOME/sshelf/meta.json` | tags, groups, pins, notes, history |
 | `$XDG_STATE_HOME/sshelf/backups/` | config snapshots |
+| `$XDG_CONFIG_HOME/sshelf/locales/` | extra or overriding translations |
 
 ```toml
 theme = "dusk"              # dusk | paper | terminal
-language = "auto"           # auto | en | ru
+language = "auto"           # auto or a locale code: en, ru, …
 readonly = false
 ssh_config = ""             # default ~/.ssh/config
 ssh_bin = "ssh"

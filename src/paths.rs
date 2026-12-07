@@ -8,6 +8,8 @@ pub struct Paths {
     pub settings: PathBuf,
     pub meta: PathBuf,
     pub backups: PathBuf,
+    /// Extra or overriding translations: `<code>.toml`.
+    pub locales: PathBuf,
 }
 
 impl Paths {
@@ -23,12 +25,14 @@ impl Paths {
                     settings: p.config_dir().join("config.toml"),
                     meta: p.data_dir().join("meta.json"),
                     backups: state.join("backups"),
+                    locales: p.config_dir().join("locales"),
                 }
             }
             None => Paths {
                 settings: fallback().join("config.toml"),
                 meta: fallback().join("meta.json"),
                 backups: fallback().join("backups"),
+                locales: fallback().join("locales"),
             },
         }
     }

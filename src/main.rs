@@ -46,7 +46,7 @@ struct Cli {
     /// Quit after an ssh session ends
     #[arg(long)]
     exit_after: bool,
-    /// Interface language: auto (from the system locale), en or ru
+    /// Interface language: auto (from the system locale) or a locale code such as en, ru
     #[arg(long, value_name = "LANG")]
     lang: Option<String>,
     /// Print host names and exit (for scripts and shell completion)
@@ -59,9 +59,10 @@ fn main() -> Result<()> {
     let paths = paths::Paths::new();
     let mut settings = settings::Settings::load(&paths.settings)
         .map_err(|e| anyhow::anyhow!("{}: {e}", paths.settings.display()))?;
-    i18n::init(i18n::resolve(
+    let locale_warnings = i18n::init(
         cli.lang.as_deref().unwrap_or(&settings.language),
-    ));
+        Some(&paths.locales),
+    );
     if cli.readonly || std::env::var("SSHELF_READONLY").is_ok_and(|v| v == "1") {
         settings.readonly = true;
     }
@@ -100,6 +101,9 @@ fn main() -> Result<()> {
     }
 
     let mut app = App::new(settings, paths, config_path, custom)?;
+    if let Some(w) = locale_warnings.first() {
+        app.set_status(w.clone(), app::Level::Warn);
+    }
     let mut terminal = ratatui::init();
     execute!(stdout(), EnableMouseCapture)?;
     let res = run(&mut terminal, &mut app);
