@@ -300,12 +300,22 @@ impl App {
     }
 
     pub fn ssh_command_line(&self, name: &str) -> String {
-        let mut v = self.ssh_base(&self.settings.ssh_bin);
-        v.push(name.to_string());
-        v.iter()
+        let mut v: Vec<String> = self
+            .ssh_base(&self.settings.ssh_bin)
+            .iter()
             .map(|s| shell_quote(s))
-            .collect::<Vec<_>>()
-            .join(" ")
+            .collect();
+        // Show the config as ~/... when that stays a plain shell word.
+        if self.custom_config {
+            let short = util::tilde(&self.config_path);
+            if shell_quote(&short) == short
+                && let Some(last) = v.last_mut()
+            {
+                *last = short;
+            }
+        }
+        v.push(shell_quote(name));
+        v.join(" ")
     }
 
     // ---------------------------------------------------------------- rows

@@ -4,18 +4,7 @@ A fast terminal UI for your `~/.ssh/config`, written in Rust. Inspired by
 [lazyssh](https://github.com/adembc/lazyssh), with the features its issue
 tracker asked for most.
 
-```
- ⌁ sshelf  ~/.ssh/config · 24 hosts · sort name ↑                    ⇄ 1 tunnel
-╭ Hosts ─────────────────────────────╮╭ db ──────────────────────────────────────╮
-│▾ ★ Pinned 1                        ││db                                        │
-│  ● web-prod  deploy@192.0.2.10 12ms││postgres@192.0.2.20:22                    │
-│▾ work 3                            ││◆ behind a jump host · g to test through  │
-│  ▾ prod 2                          ││Group         work/prod                   │
-│    ◆ db  postgres@192.0.2.20  jump ││Tags          #db #eu                     │
-│▸ Ungrouped 12                      ││Defined in    ~/.ssh/conf.d/work.conf:4   │
-│▸ Patterns & Match 3                ││Options …  Inherited (Host *) …           │
-╰────────────────────────────────────╯╰──────────────────────────────────────────╯
-```
+![sshelf demo](demo/demo.gif)
 
 ## Features
 
@@ -167,4 +156,11 @@ config file. For `~/.ssh/config` this is `~/.ssh`, which matches ssh.
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo run -- -F tests/fixtures/demo/config   # play without touching your config
+```
+
+The demo GIF is recorded with [vhs](https://github.com/charmbracelet/vhs) in a
+throwaway `$HOME` (`demo/setup.sh`), so your own config is never shown:
+
+```sh
+cargo build --release && vhs demo/demo.tape
 ```
