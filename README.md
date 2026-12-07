@@ -49,7 +49,7 @@ tracker asked for most.
   copy a ready-made scp/sshfs command.
 - **Keys.** `ssh-copy-id` a key to a host, generate an ed25519 key, assign a key
   to a host (`IdentityFile` + `IdentitiesOnly`), or copy a public key.
-- **Extras.** English and Russian interface (follows the system locale), read-only mode, a custom config path, XDG paths, three themes,
+- **Extras.** Interface in 12 languages (follows the system locale), read-only mode, a custom config path, XDG paths, three themes,
   mouse support, terminal title while connected, an optional exit after the
   session, and `--list` for scripts.
 
@@ -87,10 +87,13 @@ saves, `Esc` cancels.
 
 ## Language
 
-The interface ships in English and Russian. sshelf picks the language from
-the system locale (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`, then the OS
-setting). A language without a translation falls back to English. To force
-one:
+The interface ships in English, Chinese (Simplified), French, German, Italian,
+Japanese, Polish, Portuguese (Brazil), Russian, Spanish, Turkish and Ukrainian
+(`en`, `zh_cn`, `fr`, `de`, `it`, `ja`, `pl`, `pt_br`, `ru`, `es`, `tr`, `uk`).
+
+sshelf picks the language from the system locale (`LANGUAGE`, `LC_ALL`,
+`LC_MESSAGES`, `LANG`, then the OS setting). A language without a
+translation falls back to English. To force one:
 
 ```sh
 sshelf --lang ru            # or: language = "ru" in config.toml

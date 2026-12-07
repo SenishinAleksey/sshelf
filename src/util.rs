@@ -117,3 +117,50 @@ pub fn complete_path(input: &str) -> Option<String> {
     let head = &input[..input.len() - prefix.len()];
     Some(format!("{head}{completed}"))
 }
+
+/// Display width in terminal cells (CJK characters take two).
+pub fn width(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// Left-align `s` in `w` cells.
+pub fn pad(s: &str, w: usize) -> String {
+    let n = width(s);
+    format!("{s}{}", " ".repeat(w.saturating_sub(n)))
+}
+
+/// Cut `s` to at most `w` cells, ending with `…` when shortened, else pad.
+pub fn fit(s: &str, w: usize) -> String {
+    if width(s) <= w {
+        return pad(s, w);
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cw + 1 > w {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    if w > 0 {
+        out.push('…');
+        used += 1;
+    }
+    out + &" ".repeat(w.saturating_sub(used))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widths() {
+        assert_eq!(width("ホスト"), 6);
+        assert_eq!(pad("ホ", 4), "ホ  ");
+        assert_eq!(fit("abcdef", 4), "abc…");
+        assert_eq!(fit("ホストです", 5), "ホス…");
+        assert_eq!(fit("ab", 4), "ab  ");
+    }
+}

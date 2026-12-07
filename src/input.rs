@@ -174,7 +174,8 @@ impl TextArea {
 
     /// Cursor column in display cells, for the current line.
     pub fn cursor_x(&self) -> u16 {
-        self.line().chars().take(self.col).count() as u16
+        let before: String = self.line().chars().take(self.col).collect();
+        crate::util::width(&before) as u16
     }
 }
 

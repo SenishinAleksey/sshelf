@@ -68,7 +68,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             f.render_widget(Paragraph::new(Span::styled(p.hint.as_str(), t.dim())), hint);
         }
         Mode::Confirm(c) => {
-            let area = centered(f.area(), (c.message.chars().count() as u16 + 8).max(40), 5);
+            let area = centered(f.area(), (util::width(&c.message) as u16 + 8).max(40), 5);
             f.render_widget(Clear, area);
             let block = modal_block(&t, tr!(confirm_title)).border_style(Style::new().fg(t.warn));
             let inner = block.inner(area);
@@ -315,15 +315,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
                 }
                 let used: usize = spans.iter().map(|s| s.width()).sum::<usize>() + lat.width() + 1;
                 let room = width.saturating_sub(used);
-                let detail: String = if detail.chars().count() > room {
-                    let mut d: String = detail.chars().take(room.saturating_sub(1)).collect();
-                    if room > 0 {
-                        d.push('…');
-                    }
-                    d
-                } else {
-                    format!("{detail:<room$}")
-                };
+                let detail = util::fit(&detail, room);
                 spans.push(Span::styled(detail, t.dim()));
                 spans.push(lat);
                 ListItem::new(Line::from(spans))
@@ -362,7 +354,7 @@ fn label_width() -> usize {
         tr!(group_path),
     ]
     .iter()
-    .map(|s| s.chars().count())
+    .map(|s| util::width(s))
     .max()
     .unwrap_or(12)
         + 2
@@ -370,7 +362,7 @@ fn label_width() -> usize {
 
 fn kv<'a>(t: &Theme, k: &str, v: impl Into<Span<'a>>) -> Line<'a> {
     let w = label_width();
-    Line::from(vec![Span::styled(format!("{k:<w$}"), t.dim()), v.into()])
+    Line::from(vec![Span::styled(util::pad(k, w), t.dim()), v.into()])
 }
 
 fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
@@ -484,7 +476,7 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
                 }
                 if !m.tags.is_empty() {
                     let w = label_width();
-                    let mut spans = vec![Span::styled(format!("{:<w$}", tr!(lbl_tags)), t.dim())];
+                    let mut spans = vec![Span::styled(util::pad(tr!(lbl_tags), w), t.dim())];
                     for tag in &m.tags {
                         spans.push(Span::styled(format!("#{tag} "), Style::new().fg(t.tag)));
                     }
@@ -801,9 +793,24 @@ fn draw_transfer(f: &mut Frame, app: &App, t: &Theme, tr: &Transfer) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let rows = Layout::vertical([Constraint::Length(1); 10]).split(inner);
+    let lw = [
+        tr!(tr_direction),
+        tr!(tr_local),
+        tr!(tr_remote),
+        tr!(tr_recursive),
+    ]
+    .iter()
+    .map(|s| util::width(s))
+    .max()
+    .unwrap_or(10)
+        + 2;
     let label = |i: usize, s: &str| {
         Span::styled(
-            format!("{}{s:<12}", if tr.field == i { "› " } else { "  " }),
+            format!(
+                "{}{}",
+                if tr.field == i { "› " } else { "  " },
+                util::pad(s, lw)
+            ),
             if tr.field == i { t.title() } else { t.dim() },
         )
     };
@@ -842,9 +849,9 @@ fn draw_transfer(f: &mut Frame, app: &App, t: &Theme, tr: &Transfer) {
         rows[3],
     );
     match tr.field {
-        1 => f.set_cursor_position((rows[1].x + 14 + tr.local.cursor_x(), rows[1].y)),
+        1 => f.set_cursor_position((rows[1].x + 2 + lw as u16 + tr.local.cursor_x(), rows[1].y)),
         2 => f.set_cursor_position((
-            rows[2].x + 14 + tr.host.chars().count() as u16 + 1 + tr.remote.cursor_x(),
+            rows[2].x + 2 + lw as u16 + util::width(&tr.host) as u16 + 1 + tr.remote.cursor_x(),
             rows[2].y,
         )),
         _ => {}
@@ -940,7 +947,7 @@ fn draw_tunnels(f: &mut Frame, app: &App, t: &Theme, sel: usize, log: bool) {
                         Style::new().add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(format!("{:<34}", tn.spec)),
-                    Span::styled(format!("{state:<12}"), t.dim()),
+                    Span::styled(util::pad(&state, 14), t.dim()),
                     Span::styled(format!("pid {}  ", tn.child.id()), t.dim()),
                     Span::styled(tn.last_log(), t.dim()),
                 ])
@@ -1022,7 +1029,7 @@ fn draw_help(f: &mut Frame, t: &Theme) {
             lines.push(Line::styled(*name, t.title()));
             for (k, d) in *keys {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {k:<20}"), t.key()),
+                    Span::styled(format!("  {}", util::pad(k, 20)), t.key()),
                     Span::raw(*d),
                 ]));
             }
