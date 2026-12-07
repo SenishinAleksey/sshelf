@@ -1,0 +1,172 @@
+mod app;
+mod backup;
+mod form;
+mod input;
+mod keys;
+mod known_hosts;
+mod meta;
+mod paths;
+mod probe;
+mod settings;
+mod sshconfig;
+mod theme;
+mod tunnels;
+mod ui;
+mod util;
+
+use anyhow::Result;
+use app::{App, External};
+use clap::Parser;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use std::io::{Write, stdout};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+/// A friendly TUI for your ~/.ssh/config.
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Cli {
+    /// ssh_config file to manage (default: ~/.ssh/config, or `ssh_config` in config.toml)
+    #[arg(short = 'F', long = "config", value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Never modify ssh_config files
+    #[arg(long)]
+    readonly: bool,
+    /// Theme: dusk, paper or terminal
+    #[arg(long)]
+    theme: Option<String>,
+    /// Quit after an ssh session ends
+    #[arg(long)]
+    exit_after: bool,
+    /// Print host names and exit (for scripts and shell completion)
+    #[arg(long)]
+    list: bool,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = paths::Paths::new();
+    let mut settings = settings::Settings::load(&paths.settings)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", paths.settings.display()))?;
+    if cli.readonly || std::env::var("SSHELF_READONLY").is_ok_and(|v| v == "1") {
+        settings.readonly = true;
+    }
+    if let Some(t) = cli.theme {
+        settings.theme = t;
+    }
+    if cli.exit_after {
+        settings.exit_after_session = true;
+    }
+    let default_path = sshconfig::home().join(".ssh/config");
+    let config_path = cli
+        .config
+        .or_else(|| {
+            (!settings.ssh_config.is_empty()).then(|| sshconfig::expand_tilde(&settings.ssh_config))
+        })
+        .unwrap_or_else(|| default_path.clone());
+    let custom = config_path != default_path;
+
+    if cli.list {
+        let cfg = sshconfig::Config::load(&config_path)?;
+        for h in cfg.hosts.iter().filter(|h| !h.is_pattern()) {
+            println!("{}", h.name());
+        }
+        return Ok(());
+    }
+
+    // Ctrl+C / Ctrl+\ during a foreground ssh session go to the whole
+    // process group; catch them here so only the child reacts. A caught
+    // (not ignored) signal is reset to default in the child on exec.
+    #[cfg(unix)]
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGQUIT] {
+        signal_hook::flag::register(
+            sig,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )?;
+    }
+
+    let mut app = App::new(settings, paths, config_path, custom)?;
+    let mut terminal = ratatui::init();
+    execute!(stdout(), EnableMouseCapture)?;
+    let res = run(&mut terminal, &mut app);
+    let _ = execute!(stdout(), DisableMouseCapture);
+    ratatui::restore();
+    if app.settings.kill_tunnels_on_exit {
+        app.tunnels.stop_all();
+    } else if app.tunnels.running() > 0 {
+        eprintln!(
+            "{} tunnel(s) left running in the background",
+            app.tunnels.running()
+        );
+    }
+    res
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    while !app.quit {
+        terminal.draw(|f| ui::draw(f, app))?;
+        if event::poll(Duration::from_millis(120))? {
+            app.on_event(event::read()?);
+            // Coalesce bursts (fast typing, scroll) into one redraw.
+            while event::poll(Duration::ZERO)? {
+                app.on_event(event::read()?);
+            }
+        }
+        app.tick();
+        if let Some(ext) = app.pending.take() {
+            run_external(terminal, app, ext)?;
+        }
+    }
+    Ok(())
+}
+
+fn set_title(title: &str) {
+    let mut out = stdout();
+    let _ = write!(out, "\x1b]0;{title}\x07");
+    let _ = out.flush();
+}
+
+/// Suspend the TUI, run a command in the foreground, then come back.
+fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) -> Result<()> {
+    execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
+    disable_raw_mode()?;
+    if app.settings.set_terminal_title {
+        set_title(&ext.title);
+    }
+    println!(
+        "\x1b[2m$ {}\x1b[0m",
+        ext.argv
+            .iter()
+            .map(|a| util::shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let status = Command::new(&ext.argv[0]).args(&ext.argv[1..]).status();
+    let (ok, code) = match &status {
+        Ok(s) => (s.success(), s.code()),
+        Err(e) => {
+            eprintln!("cannot run {}: {e}", ext.argv[0]);
+            (false, None)
+        }
+    };
+    if ext.pause || status.is_err() {
+        print!("\n\x1b[2mPress Enter to return to sshelf…\x1b[0m");
+        let _ = stdout().flush();
+        let mut s = String::new();
+        let _ = std::io::stdin().read_line(&mut s);
+    }
+    if app.settings.set_terminal_title {
+        set_title("sshelf");
+    }
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    terminal.clear()?;
+    app.after_external(&ext, ok, code);
+    Ok(())
+}

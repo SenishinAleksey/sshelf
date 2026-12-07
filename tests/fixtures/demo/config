@@ -1,0 +1,24 @@
+# Demo config for sshelf — safe to play with
+Include conf.d/*.conf
+
+Host web-prod web.prod
+    HostName 192.0.2.10
+    User deploy
+    Port 2222
+    LocalForward 8080 localhost:80
+
+Host db
+  HostName=192.0.2.20
+  User postgres
+  ProxyJump web-prod
+
+Host local
+    HostName 127.0.0.1
+
+Host *.internal !bastion.internal
+    ForwardAgent no
+
+# Defaults for everything
+Host *
+    ServerAliveInterval 30
+    User admin

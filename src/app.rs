@@ -1,0 +1,1607 @@
+//! Application state and input handling. Drawing lives in `ui.rs`.
+
+use crate::form::{FKey, HostForm, Kind};
+use crate::input::TextArea;
+use crate::keys::{self, Key};
+use crate::known_hosts::{self, Candidate};
+use crate::meta::{Meta, SortBy};
+use crate::paths::Paths;
+use crate::probe::{BgMsg, Effective, Job, Ping, Pool, ProbeCtx};
+use crate::settings::Settings;
+use crate::sshconfig::{Config, HostEntry};
+use crate::theme::{self, Theme};
+use crate::tunnels::{self, Tunnels};
+use crate::util::{self, shell_quote};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Matcher, Utf32Str};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub enum Row {
+    Header {
+        label: String,
+        key: String,
+        count: usize,
+        depth: usize,
+        collapsed: bool,
+    },
+    Host {
+        idx: usize,
+        depth: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Ok,
+    Warn,
+    Error,
+}
+
+pub enum PromptKind {
+    Tags(String),
+    Group(String),
+    Note(String),
+    Forward(String),
+    Keygen(Option<String>),
+}
+
+pub struct Prompt {
+    pub title: String,
+    pub hint: String,
+    pub input: TextArea,
+    pub kind: PromptKind,
+    pub completions: Vec<String>,
+}
+
+pub enum ConfirmAction {
+    Delete(usize, String),
+    Quit,
+}
+
+pub struct Confirm {
+    pub message: String,
+    pub action: ConfirmAction,
+}
+
+pub struct KeyPicker {
+    pub keys: Vec<Key>,
+    pub sel: usize,
+}
+
+pub struct Transfer {
+    pub host: String,
+    pub upload: bool,
+    pub local: TextArea,
+    pub remote: TextArea,
+    pub recursive: bool,
+    /// 0 direction, 1 local, 2 remote, 3 recursive
+    pub field: usize,
+}
+
+pub struct KeysView {
+    pub host: Option<String>,
+    pub keys: Vec<Key>,
+    pub sel: usize,
+}
+
+pub struct ImportView {
+    pub items: Vec<(Candidate, bool)>,
+    pub sel: usize,
+}
+
+pub enum Mode {
+    Normal,
+    Search,
+    Form(Box<HostForm>, Option<KeyPicker>),
+    Prompt(Prompt),
+    Confirm(Confirm),
+    Help,
+    Tunnels { sel: usize, log: bool },
+    Transfer(Transfer),
+    Keys(KeysView),
+    Import(ImportView),
+}
+
+/// A command to run in the foreground with the TUI suspended.
+pub struct External {
+    pub argv: Vec<String>,
+    pub title: String,
+    /// Wait for Enter before returning (for short commands whose output
+    /// the user wants to read).
+    pub pause: bool,
+    pub session: bool,
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub paths: Paths,
+    pub meta: Meta,
+    pub cfg: Config,
+    pub config_path: PathBuf,
+    /// Pass `-F` to ssh tools (a non-default config is in use).
+    pub custom_config: bool,
+    pub readonly: bool,
+    pub theme: Theme,
+
+    pub rows: Vec<Row>,
+    pub sel: usize,
+    pub list_offset: usize,
+    pub list_area: Rect,
+    pub search: TextArea,
+    pub mode: Mode,
+
+    pub effective: HashMap<String, Result<Effective, String>>,
+    pub ping: HashMap<String, Ping>,
+    pool: Pool,
+    rx: Receiver<BgMsg>,
+    pub tunnels: Tunnels,
+
+    pub status: Option<(String, Level, Instant)>,
+    pub pending: Option<External>,
+    pub quit: bool,
+    last_click: Option<(Instant, usize)>,
+}
+
+impl App {
+    pub fn new(
+        settings: Settings,
+        paths: Paths,
+        config_path: PathBuf,
+        custom_config: bool,
+    ) -> anyhow::Result<App> {
+        let meta = Meta::load(&paths.meta).unwrap_or_else(|e| {
+            eprintln!("warning: {}: {e}", paths.meta.display());
+            Meta::default()
+        });
+        let cfg = Config::load(&config_path)?;
+        let (tx, rx) = channel();
+        let pool = Pool::new(
+            ProbeCtx {
+                ssh_bin: settings.ssh_bin.clone(),
+                config: custom_config.then(|| config_path.clone()),
+                timeout: Duration::from_millis(settings.ping_timeout_ms),
+            },
+            tx,
+        );
+        let theme = Theme::by_name(&settings.theme, &settings.colors);
+        let mut app = App {
+            readonly: settings.readonly,
+            settings,
+            paths,
+            meta,
+            cfg,
+            config_path,
+            custom_config,
+            theme,
+            rows: Vec::new(),
+            sel: 0,
+            list_offset: 0,
+            list_area: Rect::default(),
+            search: TextArea::new(""),
+            mode: Mode::Normal,
+            effective: HashMap::new(),
+            ping: HashMap::new(),
+            pool,
+            rx,
+            tunnels: Tunnels::default(),
+            status: None,
+            pending: None,
+            quit: false,
+            last_click: None,
+        };
+        app.rebuild_rows(None);
+        if let Some(w) = app.cfg.warnings.first() {
+            app.set_status(w.clone(), Level::Warn);
+        }
+        let ping = app.settings.ping_on_start;
+        app.probe_all(ping);
+        Ok(app)
+    }
+
+    // ---------------------------------------------------------------- data
+
+    pub fn set_status(&mut self, msg: impl Into<String>, level: Level) {
+        self.status = Some((msg.into(), level, Instant::now()));
+    }
+
+    fn probe_all(&mut self, ping: bool) {
+        let names: Vec<_> = self
+            .cfg
+            .hosts
+            .iter()
+            .filter(|h| !h.is_pattern() && h.shadowed_by.is_none())
+            .map(|h| (h.name(), own_keys(h)))
+            .collect();
+        for (name, own_keys) in names {
+            if ping {
+                self.ping.insert(name.clone(), Ping::Checking);
+            }
+            self.pool.submit(Job {
+                name,
+                own_keys,
+                ping,
+                deep: false,
+            });
+        }
+    }
+
+    fn probe_one(&mut self, name: &str, deep: bool) {
+        let Some(i) = self.cfg.find(name) else { return };
+        let own = own_keys(&self.cfg.hosts[i]);
+        self.ping.insert(name.to_string(), Ping::Checking);
+        self.pool.submit(Job {
+            name: name.to_string(),
+            own_keys: own,
+            ping: true,
+            deep,
+        });
+    }
+
+    pub fn reload(&mut self) {
+        match Config::load(&self.config_path) {
+            Ok(cfg) => {
+                self.cfg = cfg;
+                let keep = self.selected_key();
+                self.rebuild_rows(keep);
+            }
+            Err(e) => self.set_status(format!("Reload failed: {e}"), Level::Error),
+        }
+    }
+
+    /// Drain background results and reap tunnels; called every tick.
+    pub fn tick(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                BgMsg::Effective(name, eff) => {
+                    self.effective.insert(name, eff);
+                }
+                BgMsg::Ping(name, p) => {
+                    self.ping.insert(name, p);
+                }
+            }
+        }
+        for (host, reason) in self.tunnels.poll() {
+            let reason = if reason.is_empty() {
+                "exited".to_string()
+            } else {
+                reason
+            };
+            self.set_status(format!("Tunnel to {host} stopped: {reason}"), Level::Warn);
+        }
+        if let Some((_, _, t)) = &self.status
+            && t.elapsed() > Duration::from_secs(6)
+        {
+            self.status = None;
+        }
+    }
+
+    fn save_meta(&mut self) {
+        if let Err(e) = self.meta.save() {
+            self.set_status(format!("Cannot save metadata: {e}"), Level::Error);
+        }
+    }
+
+    pub fn ssh_base(&self, bin: &str) -> Vec<String> {
+        let mut v = vec![bin.to_string()];
+        if self.custom_config {
+            v.push("-F".into());
+            v.push(self.config_path.display().to_string());
+        }
+        v
+    }
+
+    pub fn ssh_command_line(&self, name: &str) -> String {
+        let mut v = self.ssh_base(&self.settings.ssh_bin);
+        v.push(name.to_string());
+        v.iter()
+            .map(|s| shell_quote(s))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    // ---------------------------------------------------------------- rows
+
+    pub fn query(&self) -> String {
+        self.search.value()
+    }
+
+    pub fn selected_host(&self) -> Option<usize> {
+        match self.rows.get(self.sel) {
+            Some(Row::Host { idx, .. }) => Some(*idx),
+            _ => None,
+        }
+    }
+
+    fn selected_key(&self) -> Option<String> {
+        match self.rows.get(self.sel)? {
+            Row::Host { idx, .. } => Some(format!("h:{}", self.cfg.hosts.get(*idx)?.name())),
+            Row::Header { key, .. } => Some(key.clone()),
+        }
+    }
+
+    fn row_key(&self, r: &Row) -> String {
+        match r {
+            Row::Host { idx, .. } => format!("h:{}", self.cfg.hosts[*idx].name()),
+            Row::Header { key, .. } => key.clone(),
+        }
+    }
+
+    fn is_collapsed(&self, key: &str) -> bool {
+        let set = &self.meta.ui.collapsed;
+        if key == "patterns" {
+            !set.contains("patterns:open")
+        } else {
+            set.contains(key)
+        }
+    }
+
+    fn toggle_collapsed(&mut self, key: &str) {
+        let set = &mut self.meta.ui.collapsed;
+        let k = if key == "patterns" {
+            "patterns:open"
+        } else {
+            key
+        };
+        if !set.remove(k) {
+            set.insert(k.to_string());
+        }
+        self.save_meta();
+        self.rebuild_rows(Some(key.to_string()));
+    }
+
+    fn sort_hosts(&self, v: &mut [usize]) {
+        let ui = &self.meta.ui;
+        let name = |i: &usize| self.cfg.hosts[*i].name().to_lowercase();
+        match ui.sort {
+            SortBy::Name => v.sort_by_key(name),
+            SortBy::Recent => v.sort_by(|a, b| {
+                let (ma, mb) = (
+                    self.meta.get(&self.cfg.hosts[*a].name()),
+                    self.meta.get(&self.cfg.hosts[*b].name()),
+                );
+                mb.last_connected
+                    .cmp(&ma.last_connected)
+                    .then_with(|| name(a).cmp(&name(b)))
+            }),
+            SortBy::Frequent => v.sort_by(|a, b| {
+                let (ma, mb) = (
+                    self.meta.get(&self.cfg.hosts[*a].name()),
+                    self.meta.get(&self.cfg.hosts[*b].name()),
+                );
+                mb.connect_count
+                    .cmp(&ma.connect_count)
+                    .then_with(|| name(a).cmp(&name(b)))
+            }),
+        }
+        if ui.reverse {
+            v.reverse();
+        }
+    }
+
+    fn haystack(&self, h: &HostEntry) -> String {
+        let name = h.name();
+        let m = self.meta.get(&name);
+        let hostname = h.get("hostname").map(str::to_string).or_else(|| {
+            self.effective
+                .get(&name)
+                .and_then(|e| e.as_ref().ok())
+                .and_then(|e| e.get("hostname").map(str::to_string))
+        });
+        [
+            name,
+            h.aliases().join(" "),
+            hostname.unwrap_or_default(),
+            h.get("user").unwrap_or_default().to_string(),
+            m.group,
+            m.tags.join(" "),
+            m.note,
+        ]
+        .join(" ")
+    }
+
+    pub fn rebuild_rows(&mut self, keep: Option<String>) {
+        let mut rows = Vec::new();
+        let hosts: Vec<usize> = (0..self.cfg.hosts.len())
+            .filter(|&i| !self.cfg.hosts[i].is_pattern())
+            .collect();
+        let q = self.query();
+        if !q.trim().is_empty() {
+            let pattern = Pattern::parse(&q, CaseMatching::Ignore, Normalization::Smart);
+            let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
+            let mut buf = Vec::new();
+            let mut scored: Vec<(u32, usize)> = hosts
+                .iter()
+                .filter_map(|&i| {
+                    let hay = self.haystack(&self.cfg.hosts[i]);
+                    pattern
+                        .score(Utf32Str::new(&hay, &mut buf), &mut matcher)
+                        .map(|s| (s, i))
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| self.cfg.hosts[a.1].name().cmp(&self.cfg.hosts[b.1].name()))
+            });
+            rows.extend(
+                scored
+                    .into_iter()
+                    .map(|(_, idx)| Row::Host { idx, depth: 0 }),
+            );
+        } else {
+            let mut pinned = Vec::new();
+            let mut grouped: std::collections::BTreeMap<Vec<String>, Vec<usize>> =
+                Default::default();
+            let mut loose = Vec::new();
+            for &i in &hosts {
+                let m = self.meta.get(&self.cfg.hosts[i].name());
+                if m.pinned {
+                    pinned.push(i);
+                } else if !m.group.is_empty() {
+                    grouped
+                        .entry(m.group.split('/').map(str::to_string).collect())
+                        .or_default()
+                        .push(i);
+                } else {
+                    loose.push(i);
+                }
+            }
+            if !pinned.is_empty() {
+                self.sort_hosts(&mut pinned);
+                let collapsed = self.is_collapsed("pinned");
+                rows.push(Row::Header {
+                    label: "Pinned".into(),
+                    key: "pinned".into(),
+                    count: pinned.len(),
+                    depth: 0,
+                    collapsed,
+                });
+                if !collapsed {
+                    rows.extend(pinned.iter().map(|&idx| Row::Host { idx, depth: 1 }));
+                }
+            }
+            // All group paths including ancestors, in component order.
+            let mut paths: std::collections::BTreeSet<Vec<String>> = Default::default();
+            for p in grouped.keys() {
+                for n in 1..=p.len() {
+                    paths.insert(p[..n].to_vec());
+                }
+            }
+            for path in &paths {
+                let hidden = (1..path.len())
+                    .any(|n| self.is_collapsed(&format!("group:{}", path[..n].join("/"))));
+                if hidden {
+                    continue;
+                }
+                let key = format!("group:{}", path.join("/"));
+                let count: usize = grouped
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(path))
+                    .map(|(_, v)| v.len())
+                    .sum();
+                let collapsed = self.is_collapsed(&key);
+                rows.push(Row::Header {
+                    label: path.last().cloned().unwrap_or_default(),
+                    key,
+                    count,
+                    depth: path.len() - 1,
+                    collapsed,
+                });
+                if !collapsed && let Some(v) = grouped.get(path) {
+                    let mut v = v.clone();
+                    self.sort_hosts(&mut v);
+                    rows.extend(v.into_iter().map(|idx| Row::Host {
+                        idx,
+                        depth: path.len(),
+                    }));
+                }
+            }
+            self.sort_hosts(&mut loose);
+            let structured = !rows.is_empty();
+            if structured && !loose.is_empty() {
+                let collapsed = self.is_collapsed("hosts");
+                rows.push(Row::Header {
+                    label: "Ungrouped".into(),
+                    key: "hosts".into(),
+                    count: loose.len(),
+                    depth: 0,
+                    collapsed,
+                });
+                if !collapsed {
+                    rows.extend(loose.iter().map(|&idx| Row::Host { idx, depth: 1 }));
+                }
+            } else {
+                rows.extend(loose.iter().map(|&idx| Row::Host { idx, depth: 0 }));
+            }
+            let patterns: Vec<usize> = (0..self.cfg.hosts.len())
+                .filter(|&i| self.cfg.hosts[i].is_pattern())
+                .collect();
+            if !patterns.is_empty() {
+                let collapsed = self.is_collapsed("patterns");
+                rows.push(Row::Header {
+                    label: "Patterns & Match".into(),
+                    key: "patterns".into(),
+                    count: patterns.len(),
+                    depth: 0,
+                    collapsed,
+                });
+                if !collapsed {
+                    rows.extend(patterns.into_iter().map(|idx| Row::Host { idx, depth: 1 }));
+                }
+            }
+        }
+        self.rows = rows;
+        let found = keep.and_then(|k| self.rows.iter().position(|r| self.row_key(r) == k));
+        self.sel = match found {
+            Some(i) => i,
+            None if !self.query().is_empty() => 0,
+            None => self.sel.min(self.rows.len().saturating_sub(1)),
+        };
+    }
+
+    fn move_sel(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let n = self.rows.len() as isize;
+        self.sel = (self.sel as isize + delta).clamp(0, n - 1) as usize;
+    }
+
+    // ---------------------------------------------------------------- input
+
+    pub fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
+            Event::Mouse(m) => {
+                if !matches!(self.mode, Mode::Normal | Mode::Search) {
+                    return;
+                }
+                match m.kind {
+                    MouseEventKind::ScrollDown => self.move_sel(1),
+                    MouseEventKind::ScrollUp => self.move_sel(-1),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let a = self.list_area;
+                        if m.column >= a.x
+                            && m.column < a.x + a.width
+                            && m.row >= a.y
+                            && m.row < a.y + a.height
+                        {
+                            let i = self.list_offset + (m.row - a.y) as usize;
+                            if i < self.rows.len() {
+                                let double = self.last_click.is_some_and(|(t, r)| {
+                                    r == i && t.elapsed() < Duration::from_millis(400)
+                                });
+                                self.sel = i;
+                                self.last_click = Some((Instant::now(), i));
+                                if double {
+                                    self.activate();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if matches!(self.mode, Mode::Normal | Mode::Search) {
+                self.request_quit();
+            } else {
+                self.mode = Mode::Normal;
+            }
+            return;
+        }
+        let mode = std::mem::replace(&mut self.mode, Mode::Normal);
+        self.mode = match mode {
+            Mode::Normal => {
+                self.on_normal(key);
+                return;
+            }
+            Mode::Search => self.on_search(key),
+            Mode::Form(form, picker) => self.on_form(form, picker, key),
+            Mode::Prompt(p) => self.on_prompt(p, key),
+            Mode::Confirm(c) => self.on_confirm(c, key),
+            Mode::Help => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => {
+                    Mode::Normal
+                }
+                _ => Mode::Help,
+            },
+            Mode::Tunnels { sel, log } => self.on_tunnels(sel, log, key),
+            Mode::Transfer(t) => self.on_transfer(t, key),
+            Mode::Keys(k) => self.on_keys(k, key),
+            Mode::Import(v) => self.on_import(v, key),
+        };
+    }
+
+    fn request_quit(&mut self) {
+        let n = self.tunnels.running();
+        if n > 0 && self.settings.kill_tunnels_on_exit {
+            self.mode = Mode::Confirm(Confirm {
+                message: format!("{n} tunnel(s) running. Quit and stop them?"),
+                action: ConfirmAction::Quit,
+            });
+        } else {
+            self.quit = true;
+        }
+    }
+
+    fn guard_write(&mut self) -> bool {
+        if self.readonly {
+            self.set_status("Read-only mode: ssh_config is not modified", Level::Warn);
+            return false;
+        }
+        true
+    }
+
+    /// Selected connectable host name, or a status message.
+    fn need_host(&mut self) -> Option<String> {
+        match self.selected_host() {
+            Some(i) if !self.cfg.hosts[i].is_pattern() => Some(self.cfg.hosts[i].name()),
+            Some(_) => {
+                self.set_status("This entry is a pattern, not a host", Level::Warn);
+                None
+            }
+            None => {
+                self.set_status("Select a host first", Level::Info);
+                None
+            }
+        }
+    }
+
+    fn activate(&mut self) {
+        match self.rows.get(self.sel).cloned() {
+            Some(Row::Header { key, .. }) => self.toggle_collapsed(&key),
+            Some(Row::Host { .. }) => self.connect(),
+            None => {}
+        }
+    }
+
+    fn connect(&mut self) {
+        let Some(name) = self.need_host() else { return };
+        let mut argv = self.ssh_base(&self.settings.ssh_bin);
+        argv.push(name.clone());
+        self.meta.touch(&name);
+        self.save_meta();
+        self.pending = Some(External {
+            argv,
+            title: name,
+            pause: false,
+            session: true,
+        });
+    }
+
+    fn on_normal(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
+            KeyCode::PageDown => self.move_sel(self.list_area.height.max(2) as isize - 1),
+            KeyCode::PageUp => self.move_sel(-(self.list_area.height.max(2) as isize - 1)),
+            KeyCode::Home => self.sel = 0,
+            KeyCode::End => self.sel = self.rows.len().saturating_sub(1),
+            KeyCode::Enter => self.activate(),
+            KeyCode::Char(' ') => {
+                if let Some(Row::Header { key, .. }) = self.rows.get(self.sel).cloned() {
+                    self.toggle_collapsed(&key);
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => match self.rows.get(self.sel).cloned() {
+                Some(Row::Header {
+                    key,
+                    collapsed: false,
+                    ..
+                }) => self.toggle_collapsed(&key),
+                Some(Row::Host { depth, .. }) if depth > 0 => {
+                    // Jump to the enclosing header.
+                    if let Some(i) = (0..self.sel).rev().find(
+                        |&i| matches!(self.rows[i], Row::Header { depth: d, .. } if d < depth),
+                    ) {
+                        self.sel = i;
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(Row::Header {
+                    key,
+                    collapsed: true,
+                    ..
+                }) = self.rows.get(self.sel).cloned()
+                {
+                    self.toggle_collapsed(&key);
+                }
+            }
+            KeyCode::Char('/') => {
+                self.mode = Mode::Search;
+            }
+            KeyCode::Esc => {
+                if !self.query().is_empty() {
+                    self.search.set("");
+                    let keep = self.selected_key();
+                    self.rebuild_rows(keep);
+                }
+            }
+            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('a') => self.open_form(None, None),
+            KeyCode::Char('e') => {
+                if let Some(i) = self.selected_host() {
+                    self.open_form(Some(i), None);
+                }
+            }
+            KeyCode::Char('C') => {
+                if let Some(i) = self.selected_host() {
+                    let name = format!("{}-copy", self.cfg.hosts[i].name());
+                    self.open_form(Some(i), Some(name));
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(i) = self.selected_host()
+                    && self.guard_write()
+                {
+                    let h = &self.cfg.hosts[i];
+                    self.mode = Mode::Confirm(Confirm {
+                        message: format!(
+                            "Delete '{}' from {}?",
+                            h.name(),
+                            util::tilde(&self.cfg.files[h.file].path)
+                        ),
+                        action: ConfirmAction::Delete(i, h.name()),
+                    });
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(name) = self.need_host() {
+                    let e = self.meta.entry(&name);
+                    e.pinned = !e.pinned;
+                    let pinned = e.pinned;
+                    self.save_meta();
+                    self.rebuild_rows(Some(format!("h:{name}")));
+                    self.set_status(
+                        if pinned {
+                            format!("Pinned {name}")
+                        } else {
+                            format!("Unpinned {name}")
+                        },
+                        Level::Info,
+                    );
+                }
+            }
+            KeyCode::Char('t') => self.open_meta_prompt(0),
+            KeyCode::Char('m') => self.open_meta_prompt(1),
+            KeyCode::Char('n') => self.open_meta_prompt(2),
+            KeyCode::Char('s') if !shift => {
+                self.meta.ui.sort = self.meta.ui.sort.next();
+                self.save_meta();
+                let keep = self.selected_key();
+                self.rebuild_rows(keep);
+            }
+            KeyCode::Char('S') => {
+                self.meta.ui.reverse = !self.meta.ui.reverse;
+                self.save_meta();
+                let keep = self.selected_key();
+                self.rebuild_rows(keep);
+            }
+            KeyCode::Char('g') => {
+                if let Some(name) = self.need_host() {
+                    self.probe_one(&name, true);
+                }
+            }
+            KeyCode::Char('r') => {
+                self.reload();
+                self.effective.clear();
+                self.probe_all(true);
+                self.set_status("Reloaded config, checking hosts…", Level::Info);
+            }
+            KeyCode::Char('c') => {
+                if let Some(name) = self.need_host() {
+                    let cmd = self.ssh_command_line(&name);
+                    let via = util::copy_to_clipboard(&cmd);
+                    self.set_status(format!("Copied `{cmd}` ({via})"), Level::Ok);
+                }
+            }
+            KeyCode::Char('f') => {
+                if let Some(name) = self.need_host() {
+                    let i = self.selected_host().unwrap_or_default();
+                    let h = &self.cfg.hosts[i];
+                    let configured: Vec<String> =
+                        ["LocalForward", "RemoteForward", "DynamicForward"]
+                            .iter()
+                            .flat_map(|k| {
+                                h.get_all(k)
+                                    .into_iter()
+                                    .map(move |v| format!("{} {v}", &k[..1]))
+                            })
+                            .collect();
+                    let hint = if configured.is_empty() {
+                        "e.g. L 8080:localhost:80 · R 9000:localhost:9000 · D 1080".to_string()
+                    } else {
+                        format!("Empty = configured forwards: {}", configured.join(", "))
+                    };
+                    self.mode = Mode::Prompt(Prompt {
+                        title: format!("Start tunnel via {name}"),
+                        hint,
+                        input: TextArea::new(""),
+                        kind: PromptKind::Forward(name),
+                        completions: Vec::new(),
+                    });
+                }
+            }
+            KeyCode::Char('F') => self.mode = Mode::Tunnels { sel: 0, log: false },
+            KeyCode::Char('x') => {
+                if let Some(name) = self.need_host() {
+                    self.mode = Mode::Transfer(Transfer {
+                        host: name,
+                        upload: true,
+                        local: TextArea::new(""),
+                        remote: TextArea::new(""),
+                        recursive: false,
+                        field: 1,
+                    });
+                }
+            }
+            KeyCode::Char('K') => {
+                let host = self
+                    .selected_host()
+                    .filter(|&i| !self.cfg.hosts[i].is_pattern())
+                    .map(|i| self.cfg.hosts[i].name());
+                self.mode = Mode::Keys(KeysView {
+                    host,
+                    keys: keys::list(),
+                    sel: 0,
+                });
+            }
+            KeyCode::Char('i') => {
+                if !self.guard_write() {
+                    return;
+                }
+                let items: Vec<(Candidate, bool)> = known_hosts::load()
+                    .into_iter()
+                    .filter(|c| !self.already_configured(c))
+                    .map(|c| (c, false))
+                    .collect();
+                if items.is_empty() {
+                    self.set_status("Nothing new to import from ~/.ssh/known_hosts", Level::Info);
+                } else {
+                    self.mode = Mode::Import(ImportView { items, sel: 0 });
+                }
+            }
+            KeyCode::Char('T') => {
+                let i = theme::NAMES
+                    .iter()
+                    .position(|n| *n == self.theme.name)
+                    .unwrap_or(0);
+                let next = theme::NAMES[(i + 1) % theme::NAMES.len()];
+                self.theme = Theme::by_name(next, &self.settings.colors);
+                self.settings.theme = next.to_string();
+                if let Err(e) = self.settings.save(&self.paths.settings) {
+                    self.set_status(format!("Cannot save settings: {e}"), Level::Error);
+                } else {
+                    self.set_status(format!("Theme: {next}"), Level::Info);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn already_configured(&self, c: &Candidate) -> bool {
+        self.cfg.hosts.iter().any(|h| {
+            let port_ok = c.port.map(|p| p.to_string()) == h.get("port").map(str::to_string);
+            (h.patterns.contains(&c.host) && c.port.is_none())
+                || (h.get("hostname") == Some(c.host.as_str()) && port_ok)
+        })
+    }
+
+    fn on_search(&mut self, key: KeyEvent) -> Mode {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.search.set("");
+                let keep = self.selected_key();
+                self.rebuild_rows(keep);
+                return Mode::Normal;
+            }
+            KeyCode::Tab => return Mode::Normal,
+            KeyCode::Enter => {
+                self.connect();
+                return Mode::Normal;
+            }
+            KeyCode::Down => self.move_sel(1),
+            KeyCode::Up => self.move_sel(-1),
+            KeyCode::Char('n') | KeyCode::Char('j') if ctrl => self.move_sel(1),
+            KeyCode::Char('p') | KeyCode::Char('k') if ctrl => self.move_sel(-1),
+            _ => {
+                if self.search.handle(key) {
+                    self.rebuild_rows(None);
+                    self.sel = 0;
+                }
+            }
+        }
+        Mode::Search
+    }
+
+    // ---------------------------------------------------------------- form
+
+    fn open_form(&mut self, idx: Option<usize>, clone_name: Option<String>) {
+        if !self.guard_write() {
+            return;
+        }
+        if let Some(i) = idx
+            && self.cfg.hosts[i].kind == crate::sshconfig::parse::BlockKind::Match
+        {
+            self.set_status(
+                "Match blocks are shown read-only; edit them in the file",
+                Level::Warn,
+            );
+            return;
+        }
+        let meta = idx
+            .map(|i| self.meta.get(&self.cfg.hosts[i].name()))
+            .unwrap_or_default();
+        let cloning = clone_name.is_some();
+        let mut form = HostForm::new(idx.map(|i| (&self.cfg.hosts[i], i)), &meta, clone_name);
+        if cloning {
+            form.editing = None;
+            form.original_name = None;
+        }
+        form.allow_wildcards = idx.is_some_and(|i| self.cfg.hosts[i].is_pattern()) && !cloning;
+        self.mode = Mode::Form(Box::new(form), None);
+    }
+
+    fn on_form(
+        &mut self,
+        mut form: Box<HostForm>,
+        picker: Option<KeyPicker>,
+        key: KeyEvent,
+    ) -> Mode {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if let Some(mut p) = picker {
+            match key.code {
+                KeyCode::Esc => return Mode::Form(form, None),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    p.sel = (p.sel + 1).min(p.keys.len().saturating_sub(1))
+                }
+                KeyCode::Up | KeyCode::Char('k') => p.sel = p.sel.saturating_sub(1),
+                KeyCode::Enter => {
+                    if let Some(k) = p.keys.get(p.sel) {
+                        let path = k.display_path();
+                        let field = form.current();
+                        let mut vals = field.input.values();
+                        if !vals.contains(&path) {
+                            vals.push(path);
+                        }
+                        field.input.set(&vals.join("\n"));
+                    }
+                    return Mode::Form(form, None);
+                }
+                _ => {}
+            }
+            return Mode::Form(form, Some(p));
+        }
+        form.error = None;
+        match key.code {
+            KeyCode::Esc => return Mode::Normal,
+            KeyCode::Char('s') if ctrl => match self.save_form(&form) {
+                Ok(()) => return Mode::Normal,
+                Err(e) => form.error = Some(e),
+            },
+            KeyCode::Char('o') if ctrl => {
+                if matches!(
+                    form.current().key,
+                    FKey::Opt("IdentityFile") | FKey::Opt("CertificateFile")
+                ) {
+                    let keys = keys::list();
+                    if keys.is_empty() {
+                        form.error = Some("No keys found in ~/.ssh".into());
+                    } else {
+                        return Mode::Form(form, Some(KeyPicker { keys, sel: 0 }));
+                    }
+                }
+            }
+            KeyCode::Right if ctrl || alt => form.set_tab((form.tab + 1) % form.tabs.len()),
+            KeyCode::Left if ctrl || alt => {
+                form.set_tab((form.tab + form.tabs.len() - 1) % form.tabs.len())
+            }
+            KeyCode::PageDown => form.set_tab((form.tab + 1) % form.tabs.len()),
+            KeyCode::PageUp => form.set_tab((form.tab + form.tabs.len() - 1) % form.tabs.len()),
+            KeyCode::Char(c @ '1'..='5') if alt => form.set_tab(c as usize - '1' as usize),
+            KeyCode::Tab => form.next_field(),
+            KeyCode::BackTab => form.prev_field(),
+            _ => {
+                let kind = form.current().kind;
+                match (kind, key.code) {
+                    (Kind::Choice(_), KeyCode::Right | KeyCode::Char(' ')) => {
+                        form.cycle_choice(true)
+                    }
+                    (Kind::Choice(_), KeyCode::Left) => form.cycle_choice(false),
+                    (Kind::Choice(_), KeyCode::Backspace | KeyCode::Delete) => {
+                        form.current().input.set("")
+                    }
+                    (Kind::Choice(_), KeyCode::Down | KeyCode::Enter) => form.next_field(),
+                    (Kind::Choice(_), KeyCode::Up) => form.prev_field(),
+                    (Kind::Choice(_), _) => {}
+                    (Kind::Text, KeyCode::Enter | KeyCode::Down) => form.next_field(),
+                    (Kind::Text, KeyCode::Up) => form.prev_field(),
+                    _ => {
+                        if !form.current().input.handle(key) {
+                            match key.code {
+                                KeyCode::Down => form.next_field(),
+                                KeyCode::Up => form.prev_field(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Mode::Form(form, None)
+    }
+
+    fn save_form(&mut self, form: &HostForm) -> Result<(), String> {
+        let r = form.result()?;
+        let new_name = r
+            .patterns
+            .iter()
+            .find(|p| !crate::sshconfig::is_wildcard(p))
+            .cloned();
+        if let Some(n) = &new_name
+            && let Some(other) = self.cfg.find(n)
+            && Some(other) != form.editing
+        {
+            return Err(format!("A host named '{n}' already exists"));
+        }
+        let fi = match form.editing {
+            Some(i) => self.cfg.update_host(i, &r.patterns, &r.options),
+            None => self.cfg.add_host(&r.patterns, &r.options),
+        };
+        if let Err(e) = self.cfg.write_file(fi, &self.paths.backups) {
+            self.reload();
+            return Err(format!("Save failed: {e}"));
+        }
+        let name = new_name.unwrap_or_else(|| r.patterns.join(" "));
+        if let Some(old) = &form.original_name {
+            self.meta.rename(old, &name);
+            if old != &name {
+                self.effective.remove(old);
+                self.ping.remove(old);
+            }
+        }
+        let e = self.meta.entry(&name);
+        e.group = r.group;
+        e.tags = r.tags;
+        e.note = r.note;
+        self.save_meta();
+        self.reload();
+        self.rebuild_rows(Some(format!("h:{name}")));
+        self.effective.remove(&name);
+        self.probe_one(&name, false);
+        let file = util::tilde(&self.cfg.files[fi].path);
+        self.set_status(format!("Saved {name} → {file}"), Level::Ok);
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- prompts
+
+    fn open_meta_prompt(&mut self, which: u8) {
+        let Some(name) = self.need_host() else { return };
+        let m = self.meta.get(&name);
+        let (title, value, kind, hint, completions) = match which {
+            0 => (
+                format!("Tags for {name}"),
+                m.tags.join(", "),
+                PromptKind::Tags(name),
+                "Comma separated",
+                Vec::new(),
+            ),
+            1 => (
+                format!("Group for {name}"),
+                m.group,
+                PromptKind::Group(name),
+                "Nested with '/', empty = ungrouped · Tab completes",
+                self.meta.groups(),
+            ),
+            _ => (
+                format!("Note for {name}"),
+                m.note,
+                PromptKind::Note(name),
+                "Free text",
+                Vec::new(),
+            ),
+        };
+        self.mode = Mode::Prompt(Prompt {
+            title,
+            hint: hint.into(),
+            input: TextArea::new(&value),
+            kind,
+            completions,
+        });
+    }
+
+    fn on_prompt(&mut self, mut p: Prompt, key: KeyEvent) -> Mode {
+        match key.code {
+            KeyCode::Esc => return Mode::Normal,
+            KeyCode::Tab => {
+                let v = p.input.value();
+                if !p.completions.is_empty() {
+                    let matches: Vec<&String> =
+                        p.completions.iter().filter(|c| c.starts_with(&v)).collect();
+                    if let Some(first) = matches.first() {
+                        let next = matches
+                            .iter()
+                            .position(|m| **m == v)
+                            .map(|i| matches[(i + 1) % matches.len()])
+                            .unwrap_or(first);
+                        p.input.set(next);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                let v = p.input.value().trim().to_string();
+                return self.submit_prompt(p.kind, v);
+            }
+            _ => {
+                p.input.handle(key);
+            }
+        }
+        Mode::Prompt(p)
+    }
+
+    fn submit_prompt(&mut self, kind: PromptKind, v: String) -> Mode {
+        match kind {
+            PromptKind::Tags(name) => {
+                self.meta.entry(&name).tags = v
+                    .split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                self.save_meta();
+                self.rebuild_rows(Some(format!("h:{name}")));
+            }
+            PromptKind::Group(name) => {
+                self.meta.entry(&name).group = v
+                    .split('/')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                self.save_meta();
+                self.rebuild_rows(Some(format!("h:{name}")));
+            }
+            PromptKind::Note(name) => {
+                self.meta.entry(&name).note = v;
+                self.save_meta();
+            }
+            PromptKind::Forward(name) => {
+                let forwards = if v.is_empty() {
+                    let i = self.cfg.find(&name);
+                    let has = i.is_some_and(|i| {
+                        let h = &self.cfg.hosts[i];
+                        ["LocalForward", "RemoteForward", "DynamicForward"]
+                            .iter()
+                            .any(|k| h.get(k).is_some())
+                    });
+                    if !has {
+                        self.set_status(
+                            format!("{name} has no configured forwards; enter one"),
+                            Level::Warn,
+                        );
+                        return Mode::Normal;
+                    }
+                    Vec::new()
+                } else {
+                    match v
+                        .split(',')
+                        .map(tunnels::parse_spec)
+                        .collect::<Result<Vec<_>, _>>()
+                    {
+                        Ok(f) => f,
+                        Err(e) => {
+                            self.set_status(e, Level::Error);
+                            return Mode::Normal;
+                        }
+                    }
+                };
+                let cfg = self.custom_config.then(|| self.config_path.clone());
+                match self
+                    .tunnels
+                    .start(&self.settings.ssh_bin, cfg.as_deref(), &name, &forwards)
+                {
+                    Ok(_) => self.set_status(
+                        format!("Tunnel started via {name} · F to manage"),
+                        Level::Ok,
+                    ),
+                    Err(e) => self.set_status(e, Level::Error),
+                }
+            }
+            PromptKind::Keygen(host) => {
+                if v.is_empty() {
+                    return Mode::Normal;
+                }
+                let path = if v.contains('/') {
+                    crate::sshconfig::expand_tilde(&v)
+                } else {
+                    keys::ssh_dir().join(&v)
+                };
+                if path.exists() {
+                    self.set_status(
+                        format!("{} already exists", util::tilde(&path)),
+                        Level::Error,
+                    );
+                    return Mode::Normal;
+                }
+                let comment = format!(
+                    "{}@{}",
+                    std::env::var("USER").unwrap_or_else(|_| "user".into()),
+                    host.as_deref().unwrap_or("sshelf")
+                );
+                self.pending = Some(External {
+                    argv: vec![
+                        "ssh-keygen".into(),
+                        "-t".into(),
+                        "ed25519".into(),
+                        "-f".into(),
+                        path.display().to_string(),
+                        "-C".into(),
+                        comment,
+                    ],
+                    title: "ssh-keygen".into(),
+                    pause: true,
+                    session: false,
+                });
+            }
+        }
+        Mode::Normal
+    }
+
+    fn on_confirm(&mut self, c: Confirm, key: KeyEvent) -> Mode {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => match c.action {
+                ConfirmAction::Delete(i, name) => {
+                    if self.cfg.hosts.get(i).map(|h| h.name()) == Some(name.clone()) {
+                        let fi = self.cfg.delete_host(i);
+                        match self.cfg.write_file(fi, &self.paths.backups) {
+                            Ok(()) => {
+                                self.meta.hosts.remove(&name);
+                                self.save_meta();
+                                self.set_status(format!("Deleted {name} (backup kept)"), Level::Ok);
+                            }
+                            Err(e) => self.set_status(format!("Delete failed: {e}"), Level::Error),
+                        }
+                        self.reload();
+                    }
+                    Mode::Normal
+                }
+                ConfirmAction::Quit => {
+                    self.quit = true;
+                    Mode::Normal
+                }
+            },
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Mode::Normal,
+            _ => Mode::Confirm(c),
+        }
+    }
+
+    // ---------------------------------------------------------------- panels
+
+    fn on_tunnels(&mut self, mut sel: usize, mut log: bool, key: KeyEvent) -> Mode {
+        let n = self.tunnels.list.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('F') => {
+                if log {
+                    log = false;
+                } else {
+                    return Mode::Normal;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => sel = (sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => sel = sel.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char('l') => log = !log && n > 0,
+            KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete => {
+                self.tunnels.stop(sel);
+                sel = sel.min(self.tunnels.list.len().saturating_sub(1));
+            }
+            _ => {}
+        }
+        Mode::Tunnels { sel, log }
+    }
+
+    pub fn transfer_argv(&self, t: &Transfer) -> Vec<String> {
+        let mut argv = self.ssh_base("scp");
+        if t.recursive {
+            argv.push("-r".into());
+        }
+        let local = crate::sshconfig::expand_tilde(t.local.value().trim())
+            .display()
+            .to_string();
+        let remote = format!("{}:{}", t.host, t.remote.value().trim());
+        if t.upload {
+            argv.push(local);
+            argv.push(remote);
+        } else {
+            argv.push(remote);
+            argv.push(local);
+        }
+        argv
+    }
+
+    fn on_transfer(&mut self, mut t: Transfer, key: KeyEvent) -> Mode {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return Mode::Normal,
+            KeyCode::Char('f') if ctrl => {
+                let mut argv = self.ssh_base("sftp");
+                argv.push(t.host.clone());
+                self.pending = Some(External {
+                    argv,
+                    title: format!("sftp {}", t.host),
+                    pause: false,
+                    session: true,
+                });
+                return Mode::Normal;
+            }
+            KeyCode::Char('y') if ctrl => {
+                let cmd = self
+                    .transfer_argv(&t)
+                    .iter()
+                    .map(|s| shell_quote(s))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let via = util::copy_to_clipboard(&cmd);
+                self.set_status(format!("Copied `{cmd}` ({via})"), Level::Ok);
+                return Mode::Normal;
+            }
+            KeyCode::Char('o') if ctrl => {
+                let local = t.local.value();
+                let local = if local.trim().is_empty() {
+                    format!("~/mnt/{}", t.host)
+                } else {
+                    local
+                };
+                let remote = t.remote.value();
+                let mut parts = vec!["sshfs".to_string()];
+                if self.custom_config {
+                    parts.push(format!(
+                        "-F {}",
+                        shell_quote(&self.config_path.display().to_string())
+                    ));
+                }
+                parts.push(shell_quote(&format!("{}:{}", t.host, remote.trim())));
+                parts.push(shell_quote(local.trim()));
+                let cmd = parts.join(" ");
+                let via = util::copy_to_clipboard(&cmd);
+                self.set_status(format!("Copied `{cmd}` ({via})"), Level::Ok);
+                return Mode::Normal;
+            }
+            KeyCode::Enter => {
+                if t.local.value().trim().is_empty() || t.remote.value().trim().is_empty() {
+                    if t.field < 2 {
+                        t.field += 1;
+                    }
+                    return Mode::Transfer(t);
+                }
+                let argv = self.transfer_argv(&t);
+                self.pending = Some(External {
+                    argv,
+                    title: format!("scp {}", t.host),
+                    pause: true,
+                    session: false,
+                });
+                return Mode::Normal;
+            }
+            KeyCode::Down => t.field = (t.field + 1).min(3),
+            KeyCode::Up | KeyCode::BackTab => t.field = t.field.saturating_sub(1),
+            KeyCode::Tab => {
+                if t.field == 1 {
+                    if let Some(c) = util::complete_path(&t.local.value()) {
+                        t.local.set(&c);
+                    }
+                } else {
+                    t.field = (t.field + 1) % 4;
+                }
+            }
+            _ => match t.field {
+                0 => {
+                    if matches!(
+                        key.code,
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                    ) {
+                        t.upload = !t.upload;
+                    }
+                }
+                1 => {
+                    t.local.handle(key);
+                }
+                2 => {
+                    t.remote.handle(key);
+                }
+                _ => {
+                    if matches!(
+                        key.code,
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                    ) {
+                        t.recursive = !t.recursive;
+                    }
+                }
+            },
+        }
+        Mode::Transfer(t)
+    }
+
+    fn on_keys(&mut self, mut v: KeysView, key: KeyEvent) -> Mode {
+        let selected = v.keys.get(v.sel).cloned();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return Mode::Normal,
+            KeyCode::Down | KeyCode::Char('j') => {
+                v.sel = (v.sel + 1).min(v.keys.len().saturating_sub(1))
+            }
+            KeyCode::Up | KeyCode::Char('k') => v.sel = v.sel.saturating_sub(1),
+            KeyCode::Char('n') => {
+                let default = match &v.host {
+                    Some(h) => format!(
+                        "id_ed25519_{}",
+                        h.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
+                    ),
+                    None => "id_ed25519".into(),
+                };
+                return Mode::Prompt(Prompt {
+                    title: "Generate ed25519 key".into(),
+                    hint: "File name in ~/.ssh (or a full path) · ssh-keygen will ask for a passphrase".into(),
+                    input: TextArea::new(&default),
+                    kind: PromptKind::Keygen(v.host.clone()),
+                    completions: Vec::new(),
+                });
+            }
+            KeyCode::Char('c') => {
+                if let Some(k) = selected
+                    && let Ok(text) = std::fs::read_to_string(k.pub_path())
+                {
+                    let via = util::copy_to_clipboard(text.trim());
+                    self.set_status(
+                        format!("Copied public key {} ({via})", k.display_path()),
+                        Level::Ok,
+                    );
+                }
+            }
+            KeyCode::Enter => {
+                if let (Some(k), Some(host)) = (selected, v.host.clone()) {
+                    let mut argv = vec![
+                        "ssh-copy-id".to_string(),
+                        "-i".into(),
+                        k.pub_path().display().to_string(),
+                    ];
+                    if self.custom_config {
+                        argv.push("-F".into());
+                        argv.push(self.config_path.display().to_string());
+                    }
+                    argv.push(host.clone());
+                    self.pending = Some(External {
+                        argv,
+                        title: format!("ssh-copy-id {host}"),
+                        pause: true,
+                        session: false,
+                    });
+                    return Mode::Normal;
+                }
+            }
+            KeyCode::Char('i') => {
+                if let (Some(k), Some(host)) = (selected, v.host.clone()) {
+                    if !self.guard_write() {
+                        return Mode::Keys(v);
+                    }
+                    if let Some(i) = self.cfg.find(&host) {
+                        let h = self.cfg.hosts[i].clone();
+                        let path = k.display_path();
+                        let mut opts = h.options.clone();
+                        if !h.get_all("IdentityFile").contains(&path.as_str()) {
+                            opts.push(("IdentityFile".into(), path.clone()));
+                        }
+                        if h.get("IdentitiesOnly").is_none() {
+                            opts.push(("IdentitiesOnly".into(), "yes".into()));
+                        }
+                        let fi = self.cfg.update_host(i, &h.patterns, &opts);
+                        match self.cfg.write_file(fi, &self.paths.backups) {
+                            Ok(()) => self.set_status(format!("{host} now uses {path}"), Level::Ok),
+                            Err(e) => self.set_status(format!("Save failed: {e}"), Level::Error),
+                        }
+                        self.reload();
+                        self.probe_one(&host, false);
+                        return Mode::Normal;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Mode::Keys(v)
+    }
+
+    fn on_import(&mut self, mut v: ImportView, key: KeyEvent) -> Mode {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return Mode::Normal,
+            KeyCode::Down | KeyCode::Char('j') => {
+                v.sel = (v.sel + 1).min(v.items.len().saturating_sub(1))
+            }
+            KeyCode::Up | KeyCode::Char('k') => v.sel = v.sel.saturating_sub(1),
+            KeyCode::Char(' ') => {
+                if let Some(it) = v.items.get_mut(v.sel) {
+                    it.1 = !it.1;
+                }
+                v.sel = (v.sel + 1).min(v.items.len().saturating_sub(1));
+            }
+            KeyCode::Char('a') => {
+                let all = v.items.iter().all(|i| i.1);
+                v.items.iter_mut().for_each(|i| i.1 = !all);
+            }
+            KeyCode::Enter => {
+                let chosen: Vec<Candidate> = v
+                    .items
+                    .iter()
+                    .filter(|i| i.1)
+                    .map(|i| i.0.clone())
+                    .collect();
+                if chosen.is_empty() {
+                    self.set_status("Select hosts with Space first", Level::Warn);
+                    return Mode::Import(v);
+                }
+                let mut added = 0;
+                for c in &chosen {
+                    let mut alias = c.alias();
+                    if self.cfg.find(&alias).is_some() {
+                        alias = format!("{alias}-imported");
+                    }
+                    let mut opts = vec![("HostName".to_string(), c.host.clone())];
+                    if let Some(p) = c.port {
+                        opts.push(("Port".into(), p.to_string()));
+                    }
+                    self.cfg.add_host(&[alias], &opts);
+                    added += 1;
+                }
+                match self.cfg.write_file(0, &self.paths.backups) {
+                    Ok(()) => self.set_status(format!("Imported {added} host(s)"), Level::Ok),
+                    Err(e) => self.set_status(format!("Import failed: {e}"), Level::Error),
+                }
+                self.reload();
+                self.probe_all(true);
+                return Mode::Normal;
+            }
+            _ => {}
+        }
+        Mode::Import(v)
+    }
+
+    /// Called after an external command returns.
+    pub fn after_external(&mut self, ext: &External, ok: bool, code: Option<i32>) {
+        if ext.session {
+            if code == Some(255) {
+                self.set_status(
+                    format!("{}: connection failed (exit 255)", ext.title),
+                    Level::Error,
+                );
+            } else if self.settings.exit_after_session {
+                self.request_quit();
+            }
+        } else if !ok {
+            self.set_status(format!("{} failed", ext.title), Level::Error);
+        }
+    }
+}
+
+fn own_keys(h: &HostEntry) -> Vec<String> {
+    h.options
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect()
+}
