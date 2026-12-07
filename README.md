@@ -49,7 +49,7 @@ tracker asked for most.
   copy a ready-made scp/sshfs command.
 - **Keys.** `ssh-copy-id` a key to a host, generate an ed25519 key, assign a key
   to a host (`IdentityFile` + `IdentitiesOnly`), or copy a public key.
-- **Extras.** Read-only mode, a custom config path, XDG paths, three themes,
+- **Extras.** English and Russian interface (follows the system locale), read-only mode, a custom config path, XDG paths, three themes,
   mouse support, terminal title while connected, an optional exit after the
   session, and `--list` for scripts.
 
@@ -85,6 +85,20 @@ Press `?` inside sshelf for all keys. The common ones:
 In forms: `Tab`/`↑↓` move between fields, `Ctrl+←/→` switch tabs, `Ctrl+S`
 saves, `Esc` cancels.
 
+## Language / Язык
+
+The interface is available in English and Russian. sshelf picks the language
+from the system locale (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`, then the
+OS setting). An unsupported locale falls back to English. To force one:
+
+```sh
+sshelf --lang ru            # or: language = "ru" in config.toml
+```
+
+Интерфейс есть на английском и русском. Язык берётся из системной локали;
+если язык не поддерживается, используется английский. Выбрать вручную:
+`--lang ru|en|auto` или `language = "ru"` в `config.toml`.
+
 ## Files
 
 | Path | What |
@@ -95,6 +109,7 @@ saves, `Esc` cancels.
 
 ```toml
 theme = "dusk"              # dusk | paper | terminal
+language = "auto"           # auto | en | ru
 readonly = false
 ssh_config = ""             # default ~/.ssh/config
 ssh_bin = "ssh"

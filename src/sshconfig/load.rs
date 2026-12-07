@@ -103,12 +103,11 @@ impl Config {
     ) -> anyhow::Result<()> {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if !visited.insert(canon) {
-            self.warnings
-                .push(format!("Include cycle skipped: {}", path.display()));
+            self.warnings.push(tr!(warn_include_cycle, path.display()));
             return Ok(());
         }
         let content = fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+            .map_err(|e| anyhow::anyhow!(tr!(err_cannot_read, path.display(), e)))?;
         let file = ConfigFile::parse(path.to_path_buf(), &content);
         let blocks = file.blocks();
         let idx = self.files.len();
@@ -140,7 +139,7 @@ impl Config {
                     .map(|(_, v)| v.to_string())
                     .unwrap_or_default();
                 if depth >= MAX_DEPTH {
-                    self.warnings.push(format!("Include too deep: {value}"));
+                    self.warnings.push(tr!(warn_include_deep, value));
                     continue;
                 }
                 for arg in split_args(&value) {

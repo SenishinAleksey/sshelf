@@ -49,9 +49,9 @@ impl SortBy {
     }
     pub fn label(self) -> &'static str {
         match self {
-            SortBy::Name => "name",
-            SortBy::Recent => "recent",
-            SortBy::Frequent => "frequent",
+            SortBy::Name => tr!(sort_name),
+            SortBy::Recent => tr!(sort_recent),
+            SortBy::Frequent => tr!(sort_frequent),
         }
     }
 }
@@ -135,15 +135,15 @@ pub fn now() -> u64 {
 /// "5m ago", "3d ago", "never".
 pub fn ago(ts: Option<u64>) -> String {
     let Some(ts) = ts else {
-        return "never".into();
+        return tr!(ago_never).into();
     };
     let d = now().saturating_sub(ts);
     match d {
-        0..60 => "just now".into(),
-        60..3600 => format!("{}m ago", d / 60),
-        3600..86400 => format!("{}h ago", d / 3600),
-        86400..2_592_000 => format!("{}d ago", d / 86400),
-        2_592_000..31_536_000 => format!("{}mo ago", d / 2_592_000),
-        _ => format!("{}y ago", d / 31_536_000),
+        0..60 => tr!(ago_now).into(),
+        60..3600 => tr!(ago_m, d / 60),
+        3600..86400 => tr!(ago_h, d / 3600),
+        86400..2_592_000 => tr!(ago_d, d / 86400),
+        2_592_000..31_536_000 => tr!(ago_mo, d / 2_592_000),
+        _ => tr!(ago_y, d / 31_536_000),
     }
 }

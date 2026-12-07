@@ -3,6 +3,7 @@
 
 use crate::app::{App, Level, Mode, Row, Transfer};
 use crate::form::{HostForm, Kind};
+use crate::i18n::{Noun, count};
 use crate::meta::ago;
 use crate::probe::Ping;
 use crate::sshconfig::parse::BlockKind;
@@ -46,7 +47,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                         ])
                     })
                     .collect();
-                draw_menu(f, &t, "Pick a key · Enter adds it", items, p.sel, 70, 14);
+                draw_menu(f, &t, tr!(pick_key_title), items, p.sel, 70, 14);
             }
         }
         Mode::Prompt(p) => {
@@ -69,7 +70,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Confirm(c) => {
             let area = centered(f.area(), (c.message.chars().count() as u16 + 8).max(40), 5);
             f.render_widget(Clear, area);
-            let block = modal_block(&t, "Confirm").border_style(Style::new().fg(t.warn));
+            let block = modal_block(&t, tr!(confirm_title)).border_style(Style::new().fg(t.warn));
             let inner = block.inner(area);
             f.render_widget(block, area);
             f.render_widget(
@@ -78,9 +79,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     Line::raw(""),
                     Line::from(vec![
                         Span::styled("y", t.key()),
-                        Span::raw(" yes   "),
+                        Span::raw(tr!(yes)),
                         Span::styled("n", t.key()),
-                        Span::raw(" no"),
+                        Span::raw(tr!(no)),
                     ]),
                 ]),
                 inner,
@@ -91,10 +92,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Transfer(tr) => draw_transfer(f, app, &t, tr),
         Mode::Keys(v) => {
             let items: Vec<Line> = if v.keys.is_empty() {
-                vec![Line::styled(
-                    "No keys in ~/.ssh yet. Press n to generate one.",
-                    t.dim(),
-                )]
+                vec![Line::styled(tr!(keys_empty), t.dim())]
             } else {
                 v.keys
                     .iter()
@@ -104,7 +102,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                             Span::raw(format!("{:<34}", k.display_path())),
                             Span::styled(k.comment.clone(), t.dim()),
                             Span::styled(
-                                if k.has_private { "" } else { "  (public only)" },
+                                if k.has_private { "" } else { tr!(public_only) },
                                 Style::new().fg(t.warn),
                             ),
                         ])
@@ -112,10 +110,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     .collect()
             };
             let title = match &v.host {
-                Some(h) => {
-                    format!("SSH keys · Enter copy-id to {h} · i use for {h} · c copy pub · n new")
-                }
-                None => "SSH keys · c copy pub · n new".to_string(),
+                Some(h) => tr!(keys_title_host, h, h),
+                None => tr!(keys_title).to_string(),
             };
             draw_menu(f, &t, &title, items, v.sel, 96, 16);
         }
@@ -137,15 +133,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     ])
                 })
                 .collect();
-            draw_menu(
-                f,
-                &t,
-                "Import from known_hosts · Space select · a all · Enter import",
-                items,
-                v.sel,
-                70,
-                20,
-            );
+            draw_menu(f, &t, tr!(import_title), items, v.sel, 70, 20);
         }
         Mode::Normal | Mode::Search => {}
     }
@@ -166,16 +154,18 @@ fn draw_top(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         Span::raw(" "),
         Span::styled(util::tilde(&app.config_path), t.dim()),
         Span::styled(
-            format!(
-                " · {visible} hosts · sort {} {arrow}",
-                app.meta.ui.sort.label()
+            tr!(
+                top_summary,
+                count(visible, Noun::Host),
+                app.meta.ui.sort.label(),
+                arrow
             ),
             t.dim(),
         ),
     ];
     if app.cfg.files.len() > 1 {
         left.push(Span::styled(
-            format!(" · {} files", app.cfg.files.len()),
+            format!(" · {}", count(app.cfg.files.len(), Noun::File)),
             t.dim(),
         ));
     }
@@ -183,13 +173,13 @@ fn draw_top(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
     let n = app.tunnels.running();
     if n > 0 {
         right.push(Span::styled(
-            format!("⇄ {n} tunnel{} ", if n == 1 { "" } else { "s" }),
+            format!("⇄ {} ", count(n, Noun::Tunnel)),
             Style::new().fg(t.ok),
         ));
     }
     if app.readonly {
         right.push(Span::styled(
-            " READ-ONLY ",
+            tr!(readonly_badge),
             Style::new().fg(t.panel_bg).bg(t.warn),
         ));
     }
@@ -212,17 +202,17 @@ fn ping_dot(app: &App, name: &str, t: &Theme) -> (Span<'static>, Span<'static>) 
             };
             (
                 Span::styled("● ", Style::new().fg(c)),
-                Span::styled(format!("{ms}ms"), t.dim()),
+                Span::styled(tr!(ms_short, ms), t.dim()),
             )
         }
         Some(Ping::Down(_)) => (
             Span::styled("● ", Style::new().fg(t.err)),
-            Span::styled("down", Style::new().fg(t.err)),
+            Span::styled(tr!(ping_down_short), Style::new().fg(t.err)),
         ),
         Some(Ping::Checking) => (Span::styled("◌ ", t.dim()), Span::raw("")),
         Some(Ping::Proxied) => (
             Span::styled("◆ ", Style::new().fg(t.accent2)),
-            Span::styled("jump", t.dim()),
+            Span::styled(tr!(ping_jump_short), t.dim()),
         ),
         None => (Span::styled("○ ", t.dim()), Span::raw("")),
     }
@@ -232,13 +222,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
     let searching = matches!(app.mode, Mode::Search);
     let query = app.query();
     let title = if query.is_empty() {
-        " Hosts ".to_string()
+        tr!(hosts_title).to_string()
     } else {
-        format!(
-            " Hosts · {} match{} ",
-            app.rows.len(),
-            if app.rows.len() == 1 { "" } else { "es" }
-        )
+        tr!(hosts_title_matches, count(app.rows.len(), Noun::Match))
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -347,9 +333,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
 
     if items.is_empty() {
         let msg = if !query.is_empty() {
-            "No matches"
+            tr!(no_matches)
         } else {
-            "No hosts yet — press a to add one, i to import from known_hosts"
+            tr!(no_hosts)
         };
         f.render_widget(
             Paragraph::new(Span::styled(msg, t.dim())).wrap(Wrap { trim: true }),
@@ -365,8 +351,26 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, t: &Theme) {
     app.list_area = list_area;
 }
 
+/// Width of the label column in the details pane: fits the longest label.
+fn label_width() -> usize {
+    [
+        tr!(lbl_group),
+        tr!(lbl_tags),
+        tr!(lbl_note),
+        tr!(lbl_last_login),
+        tr!(lbl_defined_in),
+        tr!(group_path),
+    ]
+    .iter()
+    .map(|s| s.chars().count())
+    .max()
+    .unwrap_or(12)
+        + 2
+}
+
 fn kv<'a>(t: &Theme, k: &str, v: impl Into<Span<'a>>) -> Line<'a> {
-    Line::from(vec![Span::styled(format!("{k:<14}"), t.dim()), v.into()])
+    let w = label_width();
+    Line::from(vec![Span::styled(format!("{k:<w$}"), t.dim()), v.into()])
 }
 
 fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
@@ -377,8 +381,8 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
     let title;
     match app.rows.get(app.sel) {
         None => {
-            title = " Details ".to_string();
-            lines.push(Line::styled("Nothing selected", t.dim()));
+            title = tr!(details_title).to_string();
+            lines.push(Line::styled(tr!(nothing_selected), t.dim()));
         }
         Some(Row::Header {
             label,
@@ -389,14 +393,24 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         }) => {
             title = format!(" {label} ");
             lines.push(Line::styled(label.clone(), t.title()));
-            lines.push(Line::styled(format!("{count} host(s)"), t.dim()));
+            lines.push(Line::styled(
+                crate::i18n::count(*count, Noun::Host),
+                t.dim(),
+            ));
             lines.push(Line::raw(""));
             if let Some(g) = key.strip_prefix("group:") {
-                lines.push(kv(t, "Group path", Span::raw(g.to_string())));
+                lines.push(kv(t, tr!(group_path), Span::raw(g.to_string())));
             }
             lines.push(Line::from(vec![
                 Span::styled("Enter", t.key()),
-                Span::styled(if *collapsed { " expand" } else { " collapse" }, t.dim()),
+                Span::styled(
+                    if *collapsed {
+                        tr!(expand)
+                    } else {
+                        tr!(collapse)
+                    },
+                    t.dim(),
+                ),
             ]));
         }
         Some(Row::Host { idx, .. }) => {
@@ -414,18 +428,12 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
                     format!("{kw} {}", h.patterns.join(" ")),
                     t.title(),
                 ));
-                lines.push(Line::styled(
-                    "Settings here apply to every host that matches.",
-                    t.dim(),
-                ));
+                lines.push(Line::styled(tr!(pattern_note), t.dim()));
             } else {
                 let mut head = vec![Span::styled(name.clone(), t.title())];
                 let aliases = h.aliases();
                 if !aliases.is_empty() {
-                    head.push(Span::styled(
-                        format!("  aka {}", aliases.join(", ")),
-                        t.dim(),
-                    ));
+                    head.push(Span::styled(tr!(aka, aliases.join(", ")), t.dim()));
                 }
                 lines.push(Line::from(head));
                 let eff = app.effective.get(&name).and_then(|e| e.as_ref().ok());
@@ -443,25 +451,22 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
                 );
                 lines.push(Line::styled(target, Style::new().fg(t.fg)));
                 let status = match app.ping.get(&name) {
-                    Some(Ping::Up(d)) => Span::styled(
-                        format!("● reachable · {} ms", d.as_millis()),
-                        Style::new().fg(t.ok),
-                    ),
-                    Some(Ping::Down(e)) => {
-                        Span::styled(format!("● unreachable · {e}"), Style::new().fg(t.err))
+                    Some(Ping::Up(d)) => {
+                        Span::styled(tr!(ping_up, d.as_millis()), Style::new().fg(t.ok))
                     }
-                    Some(Ping::Checking) => Span::styled("◌ checking…", t.dim()),
-                    Some(Ping::Proxied) => Span::styled(
-                        "◆ behind a jump host · g to test through it",
-                        Style::new().fg(t.accent2),
-                    ),
-                    None => Span::styled("○ not checked · g to check", t.dim()),
+                    Some(Ping::Down(e)) => Span::styled(tr!(ping_down, e), Style::new().fg(t.err)),
+                    Some(Ping::Checking) => Span::styled(tr!(ping_checking), t.dim()),
+                    Some(Ping::Proxied) => {
+                        Span::styled(tr!(ping_proxied), Style::new().fg(t.accent2))
+                    }
+                    None => Span::styled(tr!(ping_unknown), t.dim()),
                 };
                 lines.push(Line::from(status));
                 if let Some(j) = h.shadowed_by {
                     lines.push(Line::styled(
-                        format!(
-                            "⚠ '{name}' is defined earlier ({}:{}); ssh uses that one first",
+                        tr!(
+                            shadowed,
+                            name,
                             util::tilde(&app.cfg.files[app.cfg.hosts[j].file].path),
                             app.cfg.hosts[j].header + 1
                         ),
@@ -473,28 +478,29 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
                 if !m.group.is_empty() {
                     lines.push(kv(
                         t,
-                        "Group",
+                        tr!(lbl_group),
                         Span::styled(m.group.clone(), Style::new().fg(t.accent2)),
                     ));
                 }
                 if !m.tags.is_empty() {
-                    let mut spans = vec![Span::styled(format!("{:<14}", "Tags"), t.dim())];
+                    let w = label_width();
+                    let mut spans = vec![Span::styled(format!("{:<w$}", tr!(lbl_tags)), t.dim())];
                     for tag in &m.tags {
                         spans.push(Span::styled(format!("#{tag} "), Style::new().fg(t.tag)));
                     }
                     lines.push(Line::from(spans));
                 }
                 if !m.note.is_empty() {
-                    lines.push(kv(t, "Note", Span::raw(m.note.clone())));
+                    lines.push(kv(t, tr!(lbl_note), Span::raw(m.note.clone())));
                 }
                 lines.push(kv(
                     t,
-                    "Last login",
+                    tr!(lbl_last_login),
                     Span::raw(format!(
                         "{}{}",
                         ago(m.last_connected),
                         if m.connect_count > 0 {
-                            format!(" · {} total", m.connect_count)
+                            tr!(total, m.connect_count)
                         } else {
                             String::new()
                         }
@@ -503,16 +509,16 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
             }
             lines.push(kv(
                 t,
-                "Defined in",
+                tr!(lbl_defined_in),
                 Span::styled(
                     format!("{}:{}", util::tilde(&file.path), h.header + 1),
                     t.dim(),
                 ),
             ));
             lines.push(Line::raw(""));
-            lines.push(Line::styled("Options", t.title()));
+            lines.push(Line::styled(tr!(options_title), t.title()));
             if h.options.is_empty() {
-                lines.push(Line::styled("  (none)", t.dim()));
+                lines.push(Line::styled(tr!(none), t.dim()));
             }
             for (k, v) in &h.options {
                 lines.push(Line::from(vec![
@@ -524,10 +530,7 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
                 match app.effective.get(&name) {
                     Some(Ok(e)) if !e.inherited.is_empty() => {
                         lines.push(Line::raw(""));
-                        lines.push(Line::styled(
-                            "Inherited (Host * / patterns / Match)",
-                            t.title(),
-                        ));
+                        lines.push(Line::styled(tr!(inherited_title), t.title()));
                         for (k, v) in &e.inherited {
                             lines.push(Line::styled(format!("  {k:<22} {v}"), t.dim()));
                         }
@@ -585,38 +588,38 @@ fn draw_bottom(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         Mode::Search => hints(
             t,
             &[
-                ("type", "filter"),
-                ("↑↓", "move"),
-                ("Enter", "connect"),
-                ("Tab", "keep filter"),
-                ("Esc", "clear"),
+                (tr!(h_type), tr!(h_filter)),
+                ("↑↓", tr!(h_move)),
+                ("Enter", tr!(h_connect)),
+                ("Tab", tr!(h_keep_filter)),
+                ("Esc", tr!(h_clear)),
             ],
         ),
         Mode::Form(..) => hints(
             t,
             &[
-                ("Tab/↑↓", "field"),
-                ("Ctrl+←/→", "tab"),
-                ("Ctrl+S", "save"),
-                ("Esc", "cancel"),
+                ("Tab/↑↓", tr!(h_field)),
+                ("Ctrl+←/→", tr!(h_tab)),
+                ("Ctrl+S", tr!(h_save)),
+                ("Esc", tr!(h_cancel)),
             ],
         ),
         _ => hints(
             t,
             &[
-                ("Enter", "connect"),
-                ("/", "search"),
-                ("a", "add"),
-                ("e", "edit"),
-                ("d", "del"),
-                ("p", "pin"),
-                ("t", "tags"),
-                ("m", "group"),
-                ("f", "tunnel"),
-                ("x", "files"),
-                ("K", "keys"),
-                ("?", "help"),
-                ("q", "quit"),
+                ("Enter", tr!(h_connect)),
+                ("/", tr!(h_search)),
+                ("a", tr!(h_add)),
+                ("e", tr!(h_edit)),
+                ("d", tr!(h_del)),
+                ("p", tr!(h_pin)),
+                ("t", tr!(h_tags)),
+                ("m", tr!(h_group)),
+                ("f", tr!(h_tunnel)),
+                ("x", tr!(h_files)),
+                ("K", tr!(h_keys)),
+                ("?", tr!(h_help)),
+                ("q", tr!(h_quit)),
             ],
         ),
     };
@@ -658,8 +661,8 @@ fn draw_form(f: &mut Frame, form: &HostForm, t: &Theme) {
     let area = centered(f.area(), 100, f.area().height.saturating_sub(2));
     f.render_widget(Clear, area);
     let title = match &form.original_name {
-        Some(n) => format!("Edit {n}"),
-        None => "New host".to_string(),
+        Some(n) => tr!(form_edit, n),
+        None => tr!(form_new).to_string(),
     };
     let block = modal_block(t, &title);
     let inner = block.inner(area);
@@ -730,7 +733,7 @@ fn draw_form(f: &mut Frame, form: &HostForm, t: &Theme) {
             Kind::Choice(_) => {
                 let v = fl.input.value();
                 let shown = if v.is_empty() {
-                    "(default)".to_string()
+                    tr!(choice_default).to_string()
                 } else {
                     v
                 };
@@ -781,10 +784,10 @@ fn draw_form(f: &mut Frame, form: &HostForm, t: &Theme) {
         None => hints(
             t,
             &[
-                ("Tab", "next"),
-                ("Ctrl+←/→", "tabs"),
-                ("Ctrl+S", "save"),
-                ("Esc", "cancel"),
+                ("Tab", tr!(h_next)),
+                ("Ctrl+←/→", tr!(h_tabs)),
+                ("Ctrl+S", tr!(h_save)),
+                ("Esc", tr!(h_cancel)),
             ],
         ),
     };
@@ -794,7 +797,7 @@ fn draw_form(f: &mut Frame, form: &HostForm, t: &Theme) {
 fn draw_transfer(f: &mut Frame, app: &App, t: &Theme, tr: &Transfer) {
     let area = centered(f.area(), 84, 12);
     f.render_widget(Clear, area);
-    let block = modal_block(t, &format!("Files · {}", tr.host));
+    let block = modal_block(t, &tr!(files_title, tr.host));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let rows = Layout::vertical([Constraint::Length(1); 10]).split(inner);
@@ -805,27 +808,27 @@ fn draw_transfer(f: &mut Frame, app: &App, t: &Theme, tr: &Transfer) {
         )
     };
     let dir = if tr.upload {
-        "‹ upload: local → remote ›"
+        tr!(tr_upload)
     } else {
-        "‹ download: remote → local ›"
+        tr!(tr_download)
     };
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            label(0, "Direction"),
+            label(0, tr!(tr_direction)),
             Span::styled(dir, t.accent()),
         ])),
         rows[0],
     );
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            label(1, "Local"),
+            label(1, tr!(tr_local)),
             Span::raw(tr.local.value()),
         ])),
         rows[1],
     );
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            label(2, "Remote"),
+            label(2, tr!(tr_remote)),
             Span::styled(format!("{}:", tr.host), t.dim()),
             Span::raw(tr.remote.value()),
         ])),
@@ -833,7 +836,7 @@ fn draw_transfer(f: &mut Frame, app: &App, t: &Theme, tr: &Transfer) {
     );
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            label(3, "Recursive"),
+            label(3, tr!(tr_recursive)),
             Span::styled(if tr.recursive { "[x]" } else { "[ ]" }, t.accent()),
         ])),
         rows[3],
@@ -867,9 +870,9 @@ fn draw_transfer(f: &mut Frame, app: &App, t: &Theme, tr: &Transfer) {
         Paragraph::new(hints(
             t,
             &[
-                ("Enter", "run scp"),
-                ("Tab", "complete path"),
-                ("Ctrl+F", "sftp shell"),
+                ("Enter", tr!(h_run_scp)),
+                ("Tab", tr!(h_complete)),
+                ("Ctrl+F", tr!(h_sftp)),
             ],
         )),
         rows[7],
@@ -878,9 +881,9 @@ fn draw_transfer(f: &mut Frame, app: &App, t: &Theme, tr: &Transfer) {
         Paragraph::new(hints(
             t,
             &[
-                ("Ctrl+Y", "copy scp cmd"),
-                ("Ctrl+O", "copy sshfs mount cmd"),
-                ("Esc", "close"),
+                ("Ctrl+Y", tr!(h_copy_scp)),
+                ("Ctrl+O", tr!(h_copy_sshfs)),
+                ("Esc", tr!(h_close)),
             ],
         )),
         rows[8],
@@ -901,20 +904,17 @@ fn draw_tunnels(f: &mut Frame, app: &App, t: &Theme, sel: usize, log: bool) {
         let n = lines.len() as u16;
         let inner_h = area.height.saturating_sub(2);
         let p = Paragraph::new(if lines.is_empty() {
-            vec![Line::styled("(no output)", t.dim())]
+            vec![Line::styled(tr!(no_output), t.dim())]
         } else {
             lines
         })
-        .block(modal_block(t, &format!("Log · {} · {}", tn.host, tn.spec)))
+        .block(modal_block(t, &tr!(log_title, tn.host, tn.spec)))
         .scroll((n.saturating_sub(inner_h), 0));
         f.render_widget(p, area);
         return;
     }
     let items: Vec<Line> = if app.tunnels.list.is_empty() {
-        vec![Line::styled(
-            "No tunnels. Select a host and press f to start one.",
-            t.dim(),
-        )]
+        vec![Line::styled(tr!(no_tunnels), t.dim())]
     } else {
         app.tunnels
             .list
@@ -923,12 +923,12 @@ fn draw_tunnels(f: &mut Frame, app: &App, t: &Theme, sel: usize, log: bool) {
                 let (dot, state) = match tn.exited {
                     None => (
                         Span::styled("● ", Style::new().fg(t.ok)),
-                        format!("up {}", fmt_dur(tn.started.elapsed().as_secs())),
+                        tr!(tun_up, fmt_dur(tn.started.elapsed().as_secs())),
                     ),
                     Some(st) => (
                         Span::styled("● ", Style::new().fg(t.err)),
-                        format!(
-                            "exited {}",
+                        tr!(
+                            tun_exited,
                             st.code().map(|c| c.to_string()).unwrap_or_default()
                         ),
                     ),
@@ -947,79 +947,71 @@ fn draw_tunnels(f: &mut Frame, app: &App, t: &Theme, sel: usize, log: bool) {
             })
             .collect()
     };
-    draw_menu(
-        f,
-        t,
-        "Tunnels · Enter log · x stop/remove · Esc close",
-        items,
-        sel,
-        110,
-        16,
-    );
+    draw_menu(f, t, tr!(tunnels_title), items, sel, 110, 16);
 }
 
 fn fmt_dur(s: u64) -> String {
     if s < 60 {
-        format!("{s}s")
+        tr!(dur_s, s)
     } else if s < 3600 {
-        format!("{}m", s / 60)
+        tr!(dur_m, s / 60)
     } else {
-        format!("{}h{}m", s / 3600, (s % 3600) / 60)
+        tr!(dur_hm, s / 3600, (s % 3600) / 60)
     }
 }
 
 fn draw_help(f: &mut Frame, t: &Theme) {
     let sections: [(&str, &[(&str, &str)]); 4] = [
         (
-            "Navigate",
+            tr!(sec_navigate),
             &[
-                ("↑↓ j k", "move"),
-                ("PgUp PgDn Home End", "jump"),
-                ("← → h l", "collapse / expand group"),
-                ("Enter", "connect / toggle group"),
-                ("/", "fuzzy search, Enter connects"),
-                ("Esc", "clear search"),
-                ("mouse", "click select, double-click connect"),
+                ("↑↓ j k", tr!(hk_move)),
+                ("PgUp PgDn Home End", tr!(hk_jump)),
+                ("← → h l", tr!(hk_collapse)),
+                ("Enter", tr!(hk_enter)),
+                ("/", tr!(hk_search)),
+                ("Esc", tr!(hk_esc)),
+                (tr!(hk_mouse_key), tr!(hk_mouse)),
             ],
         ),
         (
-            "Hosts",
+            tr!(sec_hosts),
             &[
-                ("a", "add host"),
-                ("e", "edit host"),
-                ("C", "clone host"),
-                ("d", "delete host (backup kept)"),
-                ("i", "import from known_hosts"),
-                ("r", "reload config & re-check"),
-                ("g", "check reachability, even via jump"),
+                ("a", tr!(hk_add)),
+                ("e", tr!(hk_edit)),
+                ("C", tr!(hk_clone)),
+                ("d", tr!(hk_delete)),
+                ("i", tr!(hk_import)),
+                ("r", tr!(hk_reload)),
+                ("g", tr!(hk_check)),
             ],
         ),
         (
-            "Organize",
+            tr!(sec_organize),
             &[
-                ("p", "pin / unpin"),
-                ("t", "edit tags"),
-                ("m", "move to group (a/b nests)"),
-                ("n", "edit note"),
-                ("s / S", "sort field / reverse"),
-                ("T", "next theme"),
+                ("p", tr!(hk_pin)),
+                ("t", tr!(hk_tags)),
+                ("m", tr!(hk_group)),
+                ("n", tr!(hk_note)),
+                ("s / S", tr!(hk_sort)),
+                ("T", tr!(hk_theme)),
             ],
         ),
         (
-            "Tools",
+            tr!(sec_tools),
             &[
-                ("c", "copy ssh command"),
-                ("f", "start tunnel (port forward)"),
-                ("F", "tunnels panel"),
+                ("c", tr!(hk_copy)),
+                ("f", tr!(hk_tunnel)),
+                ("F", tr!(hk_tunnels)),
                 ("x", "scp / sftp / sshfs"),
-                ("K", "keys: copy-id, generate, assign"),
-                ("q", "quit"),
+                ("K", tr!(hk_keys)),
+                ("q", tr!(hk_quit)),
             ],
         ),
     ];
     let area = centered(f.area(), 116, 30);
     f.render_widget(Clear, area);
-    let block = modal_block(t, "Help · Esc to close");
+    let block = modal_block(t, tr!(help_title));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [l, r] =

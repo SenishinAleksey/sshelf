@@ -62,130 +62,82 @@ fn layout() -> Vec<Tab> {
     use Kind::*;
     vec![
         Tab {
-            name: "Basic",
+            name: tr!(tab_basic),
             fields: vec![
-                f(
-                    "Host",
-                    FKey::Patterns,
-                    Text,
-                    "Alias(es) to connect with, space separated: web web.prod",
-                ),
-                o("HostName", Text, "Real host name or IP address"),
-                o(
-                    "User",
-                    Text,
-                    "Remote user name (anything ssh accepts, e.g. user@domain)",
-                ),
-                o("Port", Text, "Default 22"),
-                o(
-                    "IdentityFile",
-                    Multi,
-                    "One key path per line · Ctrl+O to pick from ~/.ssh",
-                ),
-                f(
-                    "Group",
-                    FKey::Group,
-                    Text,
-                    "Folder in the host tree, nested with '/': work/prod",
-                ),
-                f(
-                    "Tags",
-                    FKey::Tags,
-                    Text,
-                    "Comma separated: db, eu, critical",
-                ),
-                f(
-                    "Note",
-                    FKey::Note,
-                    Text,
-                    "Free text shown in the details pane",
-                ),
+                f("Host", FKey::Patterns, Text, tr!(fh_host)),
+                o("HostName", Text, tr!(fh_hostname)),
+                o("User", Text, tr!(fh_user)),
+                o("Port", Text, tr!(fh_port)),
+                o("IdentityFile", Multi, tr!(fh_identity)),
+                f(tr!(lbl_group), FKey::Group, Text, tr!(fh_group)),
+                f(tr!(lbl_tags), FKey::Tags, Text, tr!(fh_tags)),
+                f(tr!(lbl_note), FKey::Note, Text, tr!(fh_note)),
             ],
         },
         Tab {
-            name: "Connection",
+            name: tr!(tab_connection),
             fields: vec![
-                o(
-                    "ProxyJump",
-                    Text,
-                    "Jump host(s): bastion or user@bastion:22,other",
-                ),
-                o(
-                    "ProxyCommand",
-                    Text,
-                    "Command used to connect, kept verbatim",
-                ),
-                o("ConnectTimeout", Text, "Seconds"),
-                o("ServerAliveInterval", Text, "Seconds between keepalives"),
-                o(
-                    "ServerAliveCountMax",
-                    Text,
-                    "Missed keepalives before disconnect",
-                ),
-                o("Compression", Choice(YES_NO), "←/→ to change"),
+                o("ProxyJump", Text, tr!(fh_proxyjump)),
+                o("ProxyCommand", Text, tr!(fh_proxycommand)),
+                o("ConnectTimeout", Text, tr!(fh_seconds)),
+                o("ServerAliveInterval", Text, tr!(fh_alive_interval)),
+                o("ServerAliveCountMax", Text, tr!(fh_alive_count)),
+                o("Compression", Choice(YES_NO), tr!(fh_choice)),
                 o(
                     "ControlMaster",
                     Choice(&["", "auto", "autoask", "yes", "no", "ask"]),
-                    "Connection sharing",
+                    tr!(fh_control_master),
                 ),
-                o("ControlPath", Text, "e.g. ~/.ssh/cm-%r@%h:%p"),
-                o("ControlPersist", Text, "e.g. 10m or yes"),
+                o("ControlPath", Text, tr!(fh_control_path)),
+                o("ControlPersist", Text, tr!(fh_control_persist)),
                 o(
                     "RequestTTY",
                     Choice(&["", "yes", "no", "force", "auto"]),
-                    "←/→ to change",
+                    tr!(fh_choice),
                 ),
-                o(
-                    "RemoteCommand",
-                    Text,
-                    "Command run on the server after login",
-                ),
+                o("RemoteCommand", Text, tr!(fh_remote_command)),
             ],
         },
         Tab {
-            name: "Forwarding",
+            name: tr!(tab_forwarding),
             fields: vec![
-                o("LocalForward", Multi, "One per line: 8080 localhost:80"),
-                o("RemoteForward", Multi, "One per line: 9000 localhost:9000"),
-                o("DynamicForward", Multi, "One per line: 1080"),
-                o("ForwardAgent", Choice(YES_NO), "←/→ to change"),
-                o("ForwardX11", Choice(YES_NO), "←/→ to change"),
-                o("ExitOnForwardFailure", Choice(YES_NO), "←/→ to change"),
+                o("LocalForward", Multi, tr!(fh_local_forward)),
+                o("RemoteForward", Multi, tr!(fh_remote_forward)),
+                o("DynamicForward", Multi, tr!(fh_dynamic_forward)),
+                o("ForwardAgent", Choice(YES_NO), tr!(fh_choice)),
+                o("ForwardX11", Choice(YES_NO), tr!(fh_choice)),
+                o("ExitOnForwardFailure", Choice(YES_NO), tr!(fh_choice)),
             ],
         },
         Tab {
-            name: "Auth",
+            name: tr!(tab_auth),
             fields: vec![
-                o(
-                    "IdentitiesOnly",
-                    Choice(YES_NO),
-                    "Only use the IdentityFile keys",
-                ),
-                o("PreferredAuthentications", Text, "e.g. publickey,password"),
-                o("PubkeyAuthentication", Choice(YES_NO), "←/→ to change"),
-                o("PasswordAuthentication", Choice(YES_NO), "←/→ to change"),
+                o("IdentitiesOnly", Choice(YES_NO), tr!(fh_identities_only)),
+                o("PreferredAuthentications", Text, tr!(fh_preferred_auth)),
+                o("PubkeyAuthentication", Choice(YES_NO), tr!(fh_choice)),
+                o("PasswordAuthentication", Choice(YES_NO), tr!(fh_choice)),
                 o(
                     "AddKeysToAgent",
                     Choice(&["", "yes", "no", "ask", "confirm"]),
-                    "←/→ to change",
+                    tr!(fh_choice),
                 ),
-                o("IdentityAgent", Text, "Agent socket path or SSH_AUTH_SOCK"),
-                o("CertificateFile", Multi, "One per line · Ctrl+O to pick"),
+                o("IdentityAgent", Text, tr!(fh_identity_agent)),
+                o("CertificateFile", Multi, tr!(fh_certificate)),
                 o(
                     "StrictHostKeyChecking",
                     Choice(&["", "yes", "accept-new", "no", "ask"]),
-                    "←/→ to change",
+                    tr!(fh_choice),
                 ),
-                o("UserKnownHostsFile", Text, "Path(s), space separated"),
+                o("UserKnownHostsFile", Text, tr!(fh_known_hosts)),
             ],
         },
         Tab {
-            name: "Advanced",
+            name: tr!(tab_advanced),
             fields: vec![f(
-                "Options",
+                tr!(options_title),
                 FKey::Advanced,
                 Kind::Advanced,
-                "Any other ssh_config option, one 'Key value' per line",
+                tr!(fh_advanced),
             )],
         },
     ]
@@ -355,7 +307,7 @@ impl HostForm {
                                 && val.parse::<u16>().is_err()
                                 && !val.starts_with('%')
                             {
-                                return Err(format!("Port must be a number, got '{val}'"));
+                                return Err(tr!(err_port, val));
                             }
                             options.push((name.to_string(), val));
                         }
@@ -368,16 +320,10 @@ impl HostForm {
                                         .iter()
                                         .any(|h| key.eq_ignore_ascii_case(h))
                                     {
-                                        return Err(format!(
-                                            "Advanced line {}: '{key}' starts a new block and is not allowed here",
-                                            n + 1
-                                        ));
+                                        return Err(tr!(err_adv_block, n + 1, key));
                                     }
                                     if value.is_empty() {
-                                        return Err(format!(
-                                            "Advanced line {}: '{key}' has no value",
-                                            n + 1
-                                        ));
+                                        return Err(tr!(err_adv_value, n + 1, key));
                                     }
                                     options.push((key, value));
                                 }
@@ -389,10 +335,10 @@ impl HostForm {
             }
         }
         if patterns.is_empty() {
-            return Err("Host is required".into());
+            return Err(tr!(err_host_required).into());
         }
         if !self.allow_wildcards && patterns.iter().all(|p| is_wildcard(p)) {
-            return Err("Host needs at least one name without wildcards".into());
+            return Err(tr!(err_host_wildcard).into());
         }
         Ok(FormResult {
             patterns,

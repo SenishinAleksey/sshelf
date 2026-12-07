@@ -253,7 +253,7 @@ impl App {
                 let keep = self.selected_key();
                 self.rebuild_rows(keep);
             }
-            Err(e) => self.set_status(format!("Reload failed: {e}"), Level::Error),
+            Err(e) => self.set_status(tr!(st_reload_failed, e), Level::Error),
         }
     }
 
@@ -271,11 +271,11 @@ impl App {
         }
         for (host, reason) in self.tunnels.poll() {
             let reason = if reason.is_empty() {
-                "exited".to_string()
+                tr!(st_exited).to_string()
             } else {
                 reason
             };
-            self.set_status(format!("Tunnel to {host} stopped: {reason}"), Level::Warn);
+            self.set_status(tr!(st_tunnel_stopped, host, reason), Level::Warn);
         }
         if let Some((_, _, t)) = &self.status
             && t.elapsed() > Duration::from_secs(6)
@@ -286,7 +286,7 @@ impl App {
 
     fn save_meta(&mut self) {
         if let Err(e) = self.meta.save() {
-            self.set_status(format!("Cannot save metadata: {e}"), Level::Error);
+            self.set_status(tr!(st_meta_save, e), Level::Error);
         }
     }
 
@@ -458,7 +458,7 @@ impl App {
                 self.sort_hosts(&mut pinned);
                 let collapsed = self.is_collapsed("pinned");
                 rows.push(Row::Header {
-                    label: "Pinned".into(),
+                    label: tr!(sec_pinned).into(),
                     key: "pinned".into(),
                     count: pinned.len(),
                     depth: 0,
@@ -509,7 +509,7 @@ impl App {
             if structured && !loose.is_empty() {
                 let collapsed = self.is_collapsed("hosts");
                 rows.push(Row::Header {
-                    label: "Ungrouped".into(),
+                    label: tr!(sec_ungrouped).into(),
                     key: "hosts".into(),
                     count: loose.len(),
                     depth: 0,
@@ -527,7 +527,7 @@ impl App {
             if !patterns.is_empty() {
                 let collapsed = self.is_collapsed("patterns");
                 rows.push(Row::Header {
-                    label: "Patterns & Match".into(),
+                    label: tr!(sec_patterns).into(),
                     key: "patterns".into(),
                     count: patterns.len(),
                     depth: 0,
@@ -630,7 +630,7 @@ impl App {
         let n = self.tunnels.running();
         if n > 0 && self.settings.kill_tunnels_on_exit {
             self.mode = Mode::Confirm(Confirm {
-                message: format!("{n} tunnel(s) running. Quit and stop them?"),
+                message: tr!(confirm_quit, n),
                 action: ConfirmAction::Quit,
             });
         } else {
@@ -640,7 +640,7 @@ impl App {
 
     fn guard_write(&mut self) -> bool {
         if self.readonly {
-            self.set_status("Read-only mode: ssh_config is not modified", Level::Warn);
+            self.set_status(tr!(st_readonly), Level::Warn);
             return false;
         }
         true
@@ -651,11 +651,11 @@ impl App {
         match self.selected_host() {
             Some(i) if !self.cfg.hosts[i].is_pattern() => Some(self.cfg.hosts[i].name()),
             Some(_) => {
-                self.set_status("This entry is a pattern, not a host", Level::Warn);
+                self.set_status(tr!(st_pattern), Level::Warn);
                 None
             }
             None => {
-                self.set_status("Select a host first", Level::Info);
+                self.set_status(tr!(st_select_host), Level::Info);
                 None
             }
         }
@@ -754,8 +754,8 @@ impl App {
                 {
                     let h = &self.cfg.hosts[i];
                     self.mode = Mode::Confirm(Confirm {
-                        message: format!(
-                            "Delete '{}' from {}?",
+                        message: tr!(
+                            confirm_delete,
                             h.name(),
                             util::tilde(&self.cfg.files[h.file].path)
                         ),
@@ -772,9 +772,9 @@ impl App {
                     self.rebuild_rows(Some(format!("h:{name}")));
                     self.set_status(
                         if pinned {
-                            format!("Pinned {name}")
+                            tr!(st_pinned, name)
                         } else {
-                            format!("Unpinned {name}")
+                            tr!(st_unpinned, name)
                         },
                         Level::Info,
                     );
@@ -804,13 +804,13 @@ impl App {
                 self.reload();
                 self.effective.clear();
                 self.probe_all(true);
-                self.set_status("Reloaded config, checking hosts…", Level::Info);
+                self.set_status(tr!(st_reloaded), Level::Info);
             }
             KeyCode::Char('c') => {
                 if let Some(name) = self.need_host() {
                     let cmd = self.ssh_command_line(&name);
                     let via = util::copy_to_clipboard(&cmd);
-                    self.set_status(format!("Copied `{cmd}` ({via})"), Level::Ok);
+                    self.set_status(tr!(st_copied, cmd, via), Level::Ok);
                 }
             }
             KeyCode::Char('f') => {
@@ -827,12 +827,12 @@ impl App {
                             })
                             .collect();
                     let hint = if configured.is_empty() {
-                        "e.g. L 8080:localhost:80 · R 9000:localhost:9000 · D 1080".to_string()
+                        tr!(fwd_hint_example).to_string()
                     } else {
-                        format!("Empty = configured forwards: {}", configured.join(", "))
+                        tr!(fwd_hint_configured, configured.join(", "))
                     };
                     self.mode = Mode::Prompt(Prompt {
-                        title: format!("Start tunnel via {name}"),
+                        title: tr!(fwd_title, name),
                         hint,
                         input: TextArea::new(""),
                         kind: PromptKind::Forward(name),
@@ -874,7 +874,7 @@ impl App {
                     .map(|c| (c, false))
                     .collect();
                 if items.is_empty() {
-                    self.set_status("Nothing new to import from ~/.ssh/known_hosts", Level::Info);
+                    self.set_status(tr!(st_nothing_import), Level::Info);
                 } else {
                     self.mode = Mode::Import(ImportView { items, sel: 0 });
                 }
@@ -888,9 +888,9 @@ impl App {
                 self.theme = Theme::by_name(next, &self.settings.colors);
                 self.settings.theme = next.to_string();
                 if let Err(e) = self.settings.save(&self.paths.settings) {
-                    self.set_status(format!("Cannot save settings: {e}"), Level::Error);
+                    self.set_status(tr!(st_settings_save, e), Level::Error);
                 } else {
-                    self.set_status(format!("Theme: {next}"), Level::Info);
+                    self.set_status(tr!(st_theme, next), Level::Info);
                 }
             }
             _ => {}
@@ -942,10 +942,7 @@ impl App {
         if let Some(i) = idx
             && self.cfg.hosts[i].kind == crate::sshconfig::parse::BlockKind::Match
         {
-            self.set_status(
-                "Match blocks are shown read-only; edit them in the file",
-                Level::Warn,
-            );
+            self.set_status(tr!(st_match_ro), Level::Warn);
             return;
         }
         let meta = idx
@@ -1006,7 +1003,7 @@ impl App {
                 ) {
                     let keys = keys::list();
                     if keys.is_empty() {
-                        form.error = Some("No keys found in ~/.ssh".into());
+                        form.error = Some(tr!(err_no_keys).into());
                     } else {
                         return Mode::Form(form, Some(KeyPicker { keys, sel: 0 }));
                     }
@@ -1062,7 +1059,7 @@ impl App {
             && let Some(other) = self.cfg.find(n)
             && Some(other) != form.editing
         {
-            return Err(format!("A host named '{n}' already exists"));
+            return Err(tr!(err_host_exists, n));
         }
         let fi = match form.editing {
             Some(i) => self.cfg.update_host(i, &r.patterns, &r.options),
@@ -1070,7 +1067,7 @@ impl App {
         };
         if let Err(e) = self.cfg.write_file(fi, &self.paths.backups) {
             self.reload();
-            return Err(format!("Save failed: {e}"));
+            return Err(tr!(err_save_failed, e));
         }
         let name = new_name.unwrap_or_else(|| r.patterns.join(" "));
         if let Some(old) = &form.original_name {
@@ -1090,7 +1087,7 @@ impl App {
         self.effective.remove(&name);
         self.probe_one(&name, false);
         let file = util::tilde(&self.cfg.files[fi].path);
-        self.set_status(format!("Saved {name} → {file}"), Level::Ok);
+        self.set_status(tr!(st_saved, name, file), Level::Ok);
         Ok(())
     }
 
@@ -1101,24 +1098,24 @@ impl App {
         let m = self.meta.get(&name);
         let (title, value, kind, hint, completions) = match which {
             0 => (
-                format!("Tags for {name}"),
+                tr!(pr_tags_title, name),
                 m.tags.join(", "),
                 PromptKind::Tags(name),
-                "Comma separated",
+                tr!(pr_tags_hint),
                 Vec::new(),
             ),
             1 => (
-                format!("Group for {name}"),
+                tr!(pr_group_title, name),
                 m.group,
                 PromptKind::Group(name),
-                "Nested with '/', empty = ungrouped · Tab completes",
+                tr!(pr_group_hint),
                 self.meta.groups(),
             ),
             _ => (
-                format!("Note for {name}"),
+                tr!(pr_note_title, name),
                 m.note,
                 PromptKind::Note(name),
-                "Free text",
+                tr!(pr_note_hint),
                 Vec::new(),
             ),
         };
@@ -1195,10 +1192,7 @@ impl App {
                             .any(|k| h.get(k).is_some())
                     });
                     if !has {
-                        self.set_status(
-                            format!("{name} has no configured forwards; enter one"),
-                            Level::Warn,
-                        );
+                        self.set_status(tr!(st_no_forwards, name), Level::Warn);
                         return Mode::Normal;
                     }
                     Vec::new()
@@ -1220,10 +1214,7 @@ impl App {
                     .tunnels
                     .start(&self.settings.ssh_bin, cfg.as_deref(), &name, &forwards)
                 {
-                    Ok(_) => self.set_status(
-                        format!("Tunnel started via {name} · F to manage"),
-                        Level::Ok,
-                    ),
+                    Ok(_) => self.set_status(tr!(st_tunnel_started, name), Level::Ok),
                     Err(e) => self.set_status(e, Level::Error),
                 }
             }
@@ -1237,10 +1228,7 @@ impl App {
                     keys::ssh_dir().join(&v)
                 };
                 if path.exists() {
-                    self.set_status(
-                        format!("{} already exists", util::tilde(&path)),
-                        Level::Error,
-                    );
+                    self.set_status(tr!(st_exists, util::tilde(&path)), Level::Error);
                     return Mode::Normal;
                 }
                 let comment = format!(
@@ -1277,9 +1265,9 @@ impl App {
                             Ok(()) => {
                                 self.meta.hosts.remove(&name);
                                 self.save_meta();
-                                self.set_status(format!("Deleted {name} (backup kept)"), Level::Ok);
+                                self.set_status(tr!(st_deleted, name), Level::Ok);
                             }
-                            Err(e) => self.set_status(format!("Delete failed: {e}"), Level::Error),
+                            Err(e) => self.set_status(tr!(st_delete_failed, e), Level::Error),
                         }
                         self.reload();
                     }
@@ -1361,7 +1349,7 @@ impl App {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let via = util::copy_to_clipboard(&cmd);
-                self.set_status(format!("Copied `{cmd}` ({via})"), Level::Ok);
+                self.set_status(tr!(st_copied, cmd, via), Level::Ok);
                 return Mode::Normal;
             }
             KeyCode::Char('o') if ctrl => {
@@ -1383,7 +1371,7 @@ impl App {
                 parts.push(shell_quote(local.trim()));
                 let cmd = parts.join(" ");
                 let via = util::copy_to_clipboard(&cmd);
-                self.set_status(format!("Copied `{cmd}` ({via})"), Level::Ok);
+                self.set_status(tr!(st_copied, cmd, via), Level::Ok);
                 return Mode::Normal;
             }
             KeyCode::Enter => {
@@ -1458,8 +1446,8 @@ impl App {
                     None => "id_ed25519".into(),
                 };
                 return Mode::Prompt(Prompt {
-                    title: "Generate ed25519 key".into(),
-                    hint: "File name in ~/.ssh (or a full path) · ssh-keygen will ask for a passphrase".into(),
+                    title: tr!(kg_title).into(),
+                    hint: tr!(kg_hint).into(),
                     input: TextArea::new(&default),
                     kind: PromptKind::Keygen(v.host.clone()),
                     completions: Vec::new(),
@@ -1470,10 +1458,7 @@ impl App {
                     && let Ok(text) = std::fs::read_to_string(k.pub_path())
                 {
                     let via = util::copy_to_clipboard(text.trim());
-                    self.set_status(
-                        format!("Copied public key {} ({via})", k.display_path()),
-                        Level::Ok,
-                    );
+                    self.set_status(tr!(st_copied_pub, k.display_path(), via), Level::Ok);
                 }
             }
             KeyCode::Enter => {
@@ -1514,8 +1499,8 @@ impl App {
                         }
                         let fi = self.cfg.update_host(i, &h.patterns, &opts);
                         match self.cfg.write_file(fi, &self.paths.backups) {
-                            Ok(()) => self.set_status(format!("{host} now uses {path}"), Level::Ok),
-                            Err(e) => self.set_status(format!("Save failed: {e}"), Level::Error),
+                            Ok(()) => self.set_status(tr!(st_now_uses, host, path), Level::Ok),
+                            Err(e) => self.set_status(tr!(err_save_failed, e), Level::Error),
                         }
                         self.reload();
                         self.probe_one(&host, false);
@@ -1553,7 +1538,7 @@ impl App {
                     .map(|i| i.0.clone())
                     .collect();
                 if chosen.is_empty() {
-                    self.set_status("Select hosts with Space first", Level::Warn);
+                    self.set_status(tr!(st_select_space), Level::Warn);
                     return Mode::Import(v);
                 }
                 let mut added = 0;
@@ -1570,8 +1555,14 @@ impl App {
                     added += 1;
                 }
                 match self.cfg.write_file(0, &self.paths.backups) {
-                    Ok(()) => self.set_status(format!("Imported {added} host(s)"), Level::Ok),
-                    Err(e) => self.set_status(format!("Import failed: {e}"), Level::Error),
+                    Ok(()) => self.set_status(
+                        tr!(
+                            st_imported,
+                            crate::i18n::count(added, crate::i18n::Noun::Host)
+                        ),
+                        Level::Ok,
+                    ),
+                    Err(e) => self.set_status(tr!(st_import_failed, e), Level::Error),
                 }
                 self.reload();
                 self.probe_all(true);
@@ -1586,15 +1577,12 @@ impl App {
     pub fn after_external(&mut self, ext: &External, ok: bool, code: Option<i32>) {
         if ext.session {
             if code == Some(255) {
-                self.set_status(
-                    format!("{}: connection failed (exit 255)", ext.title),
-                    Level::Error,
-                );
+                self.set_status(tr!(st_conn_failed, ext.title), Level::Error);
             } else if self.settings.exit_after_session {
                 self.request_quit();
             }
         } else if !ok {
-            self.set_status(format!("{} failed", ext.title), Level::Error);
+            self.set_status(tr!(st_cmd_failed, ext.title), Level::Error);
         }
     }
 }

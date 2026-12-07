@@ -104,7 +104,7 @@ impl Tunnels {
             });
         }
         let spec = if forwards.is_empty() {
-            "configured forwards".to_string()
+            tr!(configured_forwards).to_string()
         } else {
             forwards
                 .iter()

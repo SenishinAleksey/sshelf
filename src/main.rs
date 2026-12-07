@@ -1,3 +1,5 @@
+#[macro_use]
+mod i18n;
 mod app;
 mod backup;
 mod form;
@@ -44,6 +46,9 @@ struct Cli {
     /// Quit after an ssh session ends
     #[arg(long)]
     exit_after: bool,
+    /// Interface language: auto (from the system locale), en or ru
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
     /// Print host names and exit (for scripts and shell completion)
     #[arg(long)]
     list: bool,
@@ -54,6 +59,9 @@ fn main() -> Result<()> {
     let paths = paths::Paths::new();
     let mut settings = settings::Settings::load(&paths.settings)
         .map_err(|e| anyhow::anyhow!("{}: {e}", paths.settings.display()))?;
+    i18n::init(i18n::resolve(
+        cli.lang.as_deref().unwrap_or(&settings.language),
+    ));
     if cli.readonly || std::env::var("SSHELF_READONLY").is_ok_and(|v| v == "1") {
         settings.readonly = true;
     }
