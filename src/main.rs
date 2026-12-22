@@ -148,6 +148,9 @@ fn set_title(title: &str) {
 fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) -> Result<()> {
     execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen)?;
     disable_raw_mode()?;
+    // Drawing hides the cursor, and leaving the alternate screen does not
+    // bring it back. The next draw hides it again.
+    terminal.show_cursor()?;
     if app.settings.set_terminal_title {
         set_title(&ext.title);
     }
