@@ -21,7 +21,8 @@ pub struct Settings {
     pub kill_tunnels_on_exit: bool,
     pub ping_on_start: bool,
     pub ping_timeout_ms: u64,
-    /// Set the terminal title to the host while connected.
+    /// Set the terminal title to the host while connected, and the tmux
+    /// window name too unless the window was named by hand.
     pub set_terminal_title: bool,
     /// Interface language: `auto` (system locale) or a locale code (`en`, `ru`, …).
     pub language: String,

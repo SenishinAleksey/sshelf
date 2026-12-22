@@ -39,7 +39,7 @@ tracker asked for most.
 - **Keys.** `ssh-copy-id` a key to a host, generate an ed25519 key, assign a key
   to a host (`IdentityFile` + `IdentitiesOnly`), or copy a public key.
 - **Extras.** Interface in 12 languages (follows the system locale), read-only mode, a custom config path, XDG paths, three themes,
-  mouse support, terminal title while connected, an optional exit after the
+  mouse support, host name in the terminal title and tmux window while connected, an optional exit after the
   session, and `--list` for scripts.
 
 sshelf never stores passwords. Use keys or an agent; for password logins, ssh
@@ -141,7 +141,7 @@ exit_after_session = false
 kill_tunnels_on_exit = true
 ping_on_start = true
 ping_timeout_ms = 1500
-set_terminal_title = true
+set_terminal_title = true   # also names the tmux window
 
 [colors]                    # optional overrides: fg dim accent accent2 border
 accent = "#7aa2f7"          # sel_bg sel_fg ok warn err tag panel_bg

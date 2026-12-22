@@ -12,6 +12,7 @@ mod probe;
 mod settings;
 mod sshconfig;
 mod theme;
+mod tmux;
 mod tunnels;
 mod ui;
 mod util;
@@ -154,6 +155,12 @@ fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) ->
     if app.settings.set_terminal_title {
         set_title(&ext.title);
     }
+    let window = app
+        .settings
+        .set_terminal_title
+        .then(tmux::Pane::current)
+        .flatten()
+        .and_then(|pane| pane.rename(&ext.title).map(|renamed| (pane, renamed)));
     println!(
         "\x1b[2m$ {}\x1b[0m",
         ext.argv
@@ -178,6 +185,9 @@ fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) ->
     }
     if app.settings.set_terminal_title {
         set_title("sshelf");
+    }
+    if let Some((pane, renamed)) = window {
+        pane.restore(renamed);
     }
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, EnableMouseCapture)?;
