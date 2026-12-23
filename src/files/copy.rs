@@ -15,15 +15,16 @@ const BLOCK: usize = 32 * 1024;
 
 const SPECIAL_BITS_REMOVED: &str = "special permission bits (setuid, setgid, sticky) were removed";
 
-/// What to do if the target exists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What to do if the target exists. With the version that the user agreed to lose,
+/// anything else at the target makes the outcome `Exists`; `None` is any version.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum How {
     /// Nothing: return `Outcome::Exists`.
     Ask,
     /// Put the new file in its place, or return `Outcome::NeedsInPlace`.
-    Replace,
+    Replace(Option<Meta>),
     /// Write over its contents. A failure leaves it incomplete.
-    InPlace,
+    InPlace(Option<Meta>),
 }
 
 /// Why a file cannot be replaced, only written over.
@@ -92,9 +93,14 @@ pub fn copy_file(
     if source.kind != Kind::File {
         return Err(other("the source is not a regular file").into());
     }
+    let (ask, in_place, seen) = match how {
+        How::Ask => (true, false, None),
+        How::Replace(seen) => (false, false, seen),
+        How::InPlace(seen) => (false, true, seen),
+    };
     let old = match find(dst, to)? {
         None => None,
-        Some(target) if how == How::Ask || target.kind == Kind::Dir => {
+        Some(target) if ask || target.kind == Kind::Dir || !agreed(&seen, &target) => {
             return Ok(Outcome::Exists { source, target });
         }
         Some(_) => Some(resolve(dst, to)?),
@@ -106,16 +112,21 @@ pub fn copy_file(
         source,
         dst,
         ctl,
+        seen,
     };
     match old {
         None => job.through_temporary(to, None),
-        Some(Old::BrokenLink) if how == How::InPlace => {
-            Err(other("the target is a broken link").into())
-        }
+        Some(Old::BrokenLink) if in_place => Err(other("the target is a broken link").into()),
         Some(Old::BrokenLink) => job.through_temporary(to, Some(None)),
-        Some(Old::File(path, _)) if how == How::InPlace => job.in_place(&path),
+        Some(Old::File(path, _)) if in_place => job.in_place(&path),
         Some(Old::File(path, meta)) => job.through_temporary(&path, Some(Some(&meta))),
     }
+}
+
+/// Whether the user agreed to lose what is at the target.
+fn agreed(seen: &Option<Meta>, target: &Meta) -> bool {
+    let version = |m: &Meta| (m.kind, m.size, m.mtime);
+    seen.as_ref().is_none_or(|s| version(s) == version(target))
 }
 
 fn other(why: &str) -> FsError {
@@ -319,6 +330,8 @@ struct Job<'a, 'c> {
     source: Meta,
     dst: &'a mut dyn Fs,
     ctl: Ctl<'c>,
+    /// The version of the target that may be overwritten, if not any.
+    seen: Option<Meta>,
 }
 
 impl Job<'_, '_> {
@@ -389,8 +402,19 @@ impl Job<'_, '_> {
             Err(failure) => return Err(discard(self.dst, &temp, failure)),
         };
 
+        let mut taken = old.is_some();
+        if taken && self.seen.is_some() {
+            // The copying may have taken long.
+            match find(self.dst, to) {
+                Ok(Some(target)) if !agreed(&self.seen, &target) => {
+                    return self.name_taken(to, &temp);
+                }
+                Ok(target) => taken = target.is_some(),
+                Err(e) => return Err(discard(self.dst, &temp, Failure::target(e))),
+            }
+        }
         let mut old_removed = false;
-        let renamed = if old.is_none() {
+        let renamed = if !taken {
             match self.dst.rename_new(&temp, to) {
                 Err(FsError::Exists) => return self.name_taken(to, &temp),
                 renamed => renamed,
@@ -419,7 +443,7 @@ impl Job<'_, '_> {
         }
     }
 
-    /// Something got the name `to` during the copying.
+    /// Something else got the name `to` during the copying.
     fn name_taken(self, to: &FsPath, temp: &FsPath) -> Result<Outcome, CopyError> {
         let (target, error) = match find(self.dst, to) {
             Ok(target) => (target, FsError::Exists),
@@ -440,6 +464,19 @@ impl Job<'_, '_> {
     /// then the file is only rewritten with its own bytes.
     fn in_place(mut self, to: &FsPath) -> Result<Outcome, CopyError> {
         let mut reader = BufReader::with_capacity(BLOCK, self.src.reader(self.from)?);
+        if self.seen.is_some() {
+            match find(self.dst, to)? {
+                Some(target) if !agreed(&self.seen, &target) => {
+                    let source = self.source;
+                    return Ok(Outcome::Exists { source, target });
+                }
+                Some(_) => {}
+                None => {
+                    drop(reader);
+                    return self.through_temporary(to, None);
+                }
+            }
+        }
         let writer = self.dst.writer(to, WriteHow::Overwrite)?;
         let least = self.source.size;
         transfer(&mut reader, writer, &mut self.ctl, least).map_err(|f| f.error)?;
@@ -605,7 +642,7 @@ mod tests {
 
     #[test]
     fn new_file_keeps_mode_and_mtime() {
-        for how in [How::Ask, How::Replace, How::InPlace] {
+        for how in [How::Ask, How::Replace(None), How::InPlace(None)] {
             let mut s = setup();
             LocalFs
                 .set_attrs(&s.from, Some(0o4755), Some(1_600_000_000))
@@ -652,7 +689,7 @@ mod tests {
                 .set_attrs(&s.from, Some(0o600), Some(1_600_000_000))
                 .unwrap();
             s.dst.faults().no_atomic_replace = no_atomic_replace;
-            assert_eq!(s.copy(How::Replace), DONE);
+            assert_eq!(s.copy(How::Replace(None)), DONE);
             s.assert_copied();
             let meta = LocalFs.stat(&s.to).unwrap();
             assert_eq!((meta.mode, meta.mtime), (Some(0o640), Some(1_600_000_000)));
@@ -666,7 +703,7 @@ mod tests {
             LocalFs
                 .set_attrs(&s.to, Some(special | 0o750), None)
                 .unwrap();
-            let text = warning(s.copy(How::Replace));
+            let text = warning(s.copy(How::Replace(None)));
             assert_eq!(text, SPECIAL_BITS_REMOVED);
             s.assert_copied();
             assert_eq!(mode(&s.to), 0o750);
@@ -675,7 +712,7 @@ mod tests {
         let mut s = setup_old();
         LocalFs.set_attrs(&s.to, Some(0o4750), None).unwrap();
         s.dst.faults().fail_attrs = Some(FsError::Denied);
-        let text = warning(s.copy(How::Replace));
+        let text = warning(s.copy(How::Replace(None)));
         assert!(text.starts_with("modification time not set"));
         assert!(text.ends_with(&format!("; {SPECIAL_BITS_REMOVED}")));
     }
@@ -686,7 +723,7 @@ mod tests {
         for mut s in [setup(), setup_old()] {
             s.dst.faults().create_then_fail = true;
             let before = s.names();
-            let e = s.copy(How::Replace).unwrap_err();
+            let e = s.copy(How::Replace(None)).unwrap_err();
             assert_eq!(e.error, FsError::Exists);
             let mut names = s.names();
             names.retain(|n| !before.contains(n));
@@ -696,7 +733,7 @@ mod tests {
 
     #[test]
     fn replace_through_symlink() {
-        for how in [How::Replace, How::InPlace] {
+        for how in [How::Replace(None), How::InPlace(None)] {
             let mut s = setup();
             let sub = s.folder.join(b"sub");
             let real = sub.join(b"real");
@@ -727,14 +764,14 @@ mod tests {
             Ok(Outcome::Exists { target, .. }) => assert_eq!(target.kind, Kind::Symlink),
             other => panic!("{other:?}"),
         }
-        message(s.copy(How::InPlace));
+        message(s.copy(How::InPlace(None)));
         s.dst.faults().deny_create = true;
-        assert_eq!(s.copy(How::Replace), failed(FsError::Denied));
+        assert_eq!(s.copy(How::Replace(None)), failed(FsError::Denied));
         assert_eq!(s.names(), [b"target".to_vec()]);
         assert_eq!(LocalFs.lstat(&s.to).unwrap().kind, Kind::Symlink);
 
         s.dst.faults().deny_create = false;
-        assert_eq!(s.copy(How::Replace), DONE);
+        assert_eq!(s.copy(How::Replace(None)), DONE);
         assert_eq!(LocalFs.lstat(&s.to).unwrap().kind, Kind::File);
         s.assert_copied();
         assert_eq!(mode(&s.to), 0o755);
@@ -744,20 +781,20 @@ mod tests {
     fn link_loop_is_not_replaced() {
         let mut s = setup();
         symlink(&s.to, &s.to);
-        message(s.copy(How::Replace));
+        message(s.copy(How::Replace(None)));
         assert_eq!(LocalFs.lstat(&s.to).unwrap().kind, Kind::Symlink);
         assert_eq!(s.names(), [b"target".to_vec()]);
     }
 
     #[test]
     fn disk_full_keeps_old_file() {
-        for how in [How::Ask, How::Replace] {
+        for how in [How::Ask, How::Replace(None)] {
             let mut s = setup_old();
             if how == How::Ask {
                 LocalFs.remove(&s.to).unwrap();
             }
             s.dst.faults().fail_write_after = Some((100 * 1024, full()));
-            assert_eq!(s.copy(how), failed(full()));
+            assert_eq!(s.copy(how.clone()), failed(full()));
             match how {
                 How::Ask => assert!(s.names().is_empty()),
                 _ => s.assert_untouched(),
@@ -771,7 +808,7 @@ mod tests {
         for error in [full(), gone()] {
             let mut s = setup_old();
             s.src.faults().fail_read_after = Some((100 * 1024, error.clone()));
-            assert_eq!(s.copy(How::Replace), failed(error));
+            assert_eq!(s.copy(How::Replace(None)), failed(error));
             s.assert_untouched();
         }
     }
@@ -782,7 +819,7 @@ mod tests {
         for at in [1, 300_000] {
             let mut s = setup_old();
             let cancel = AtomicBool::new(false);
-            let outcome = s.copy_with(How::Replace, &cancel, |n| {
+            let outcome = s.copy_with(How::Replace(None), &cancel, |n| {
                 if n >= at {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -794,7 +831,7 @@ mod tests {
 
     #[test]
     fn cancelled_before_the_start() {
-        for how in [How::Replace, How::InPlace] {
+        for how in [How::Replace(None), How::InPlace(None)] {
             let mut s = setup_old();
             let outcome = s.copy_with(how, &AtomicBool::new(true), |_| panic!("copied"));
             assert_eq!(outcome, failed(FsError::Cancelled));
@@ -804,7 +841,7 @@ mod tests {
 
     #[test]
     fn target_appears_during_copy() {
-        for how in [How::Ask, How::Replace] {
+        for how in [How::Ask, How::Replace(None)] {
             let mut s = setup();
             let to = s.to.clone();
             let mut appeared = false;
@@ -820,16 +857,104 @@ mod tests {
         }
     }
 
+    /// What a question about the target shows.
+    fn seen(s: &Setup) -> Option<Meta> {
+        Some(LocalFs.stat(&s.to).unwrap())
+    }
+
+    /// Changes the target the way another program would.
+    fn rewrite(p: &FsPath, data: &[u8], mtime: i64) {
+        std::fs::write(os(p), data).unwrap();
+        LocalFs.set_attrs(p, None, Some(mtime)).unwrap();
+    }
+
+    const HOWS: [fn(Option<Meta>) -> How; 2] = [How::Replace, How::InPlace];
+
+    #[test]
+    fn only_the_version_seen_is_overwritten() {
+        let same_size = [b'x'; OLD.len()];
+        for how in HOWS {
+            for (data, mtime) in [(&b"longer or shorter"[..], 1_500_000_000), (&same_size, 7)] {
+                let mut s = setup_old();
+                let how = how(seen(&s));
+                rewrite(&s.to, data, mtime);
+                let outcome = s.copy_with(how, &AtomicBool::new(false), |_| panic!("copied"));
+                let source = LocalFs.stat(&s.from).unwrap();
+                let target = LocalFs.stat(&s.to).unwrap();
+                assert_eq!(outcome, Ok(Outcome::Exists { source, target }));
+                assert_eq!(get(&s.to), data);
+                assert_eq!(s.names(), [b"target".to_vec()]);
+            }
+            let mut s = setup_old();
+            let how = how(seen(&s));
+            assert_eq!(s.copy(how), DONE);
+            s.assert_copied();
+        }
+    }
+
+    #[test]
+    fn target_changes_during_copy() {
+        for no_atomic_replace in [false, true] {
+            let mut s = setup_old();
+            s.dst.faults().no_atomic_replace = no_atomic_replace;
+            let how = How::Replace(seen(&s));
+            let to = s.to.clone();
+            let outcome = s.copy_with(how, &AtomicBool::new(false), |_| {
+                rewrite(&to, b"changed", 7);
+            });
+            let source = LocalFs.stat(&s.from).unwrap();
+            let target = LocalFs.stat(&s.to).unwrap();
+            assert_eq!(outcome, Ok(Outcome::Exists { source, target }));
+            assert_eq!(get(&s.to), b"changed");
+            assert_eq!(s.names(), [b"target".to_vec()]);
+        }
+    }
+
+    #[test]
+    fn vanished_target_is_no_conflict() {
+        for how in HOWS {
+            let mut s = setup_old();
+            let how = how(seen(&s));
+            LocalFs.remove(&s.to).unwrap();
+            assert_eq!(s.copy(how), DONE);
+            s.assert_copied();
+        }
+        let mut s = setup_old();
+        let how = How::Replace(seen(&s));
+        let to = s.to.clone();
+        let outcome = s.copy_with(how, &AtomicBool::new(false), |_| {
+            let _ = LocalFs.remove(&to);
+        });
+        assert_eq!(outcome, DONE);
+        s.assert_copied();
+    }
+
+    #[test]
+    fn version_seen_through_a_link() {
+        for how in HOWS {
+            let mut s = setup_old();
+            let file = s.folder.join(b"file");
+            LocalFs.rename_new(&s.to, &file).unwrap();
+            symlink(&file, &s.to);
+            let agreed = seen(&s);
+            assert_eq!(s.copy(how(agreed.clone())), DONE);
+            assert_eq!(LocalFs.lstat(&s.to).unwrap().kind, Kind::Symlink);
+            assert!(get(&file) == s.data);
+            // The file is another now, the link is as it was.
+            assert!(matches!(s.copy(how(agreed)), Ok(Outcome::Exists { .. })));
+        }
+    }
+
     #[test]
     fn unwritable_folder_asks() {
         let mut s = setup_old();
         s.dst.faults().deny_create = true;
         let asks = Ok(Outcome::NeedsInPlace(InPlaceWhy::FolderNotWritable));
-        assert_eq!(s.copy(How::Replace), asks);
+        assert_eq!(s.copy(How::Replace(None)), asks);
         s.assert_untouched();
         // There is nothing to write over.
         LocalFs.remove(&s.to).unwrap();
-        assert_eq!(s.copy(How::Replace), failed(FsError::Denied));
+        assert_eq!(s.copy(How::Replace(None)), failed(FsError::Denied));
         assert!(s.names().is_empty());
     }
 
@@ -839,7 +964,9 @@ mod tests {
         let (user, group) = LocalFs.stat(&s.to).unwrap().owner.unwrap();
         for owner in [(user + 1, group), (user, group + 1)] {
             s.dst.faults().owner_override = Some(owner);
-            let outcome = s.copy_with(How::Replace, &AtomicBool::new(false), |_| panic!("copied"));
+            let outcome = s.copy_with(How::Replace(None), &AtomicBool::new(false), |_| {
+                panic!("copied")
+            });
             let asks = Ok(Outcome::NeedsInPlace(InPlaceWhy::OwnerChanges));
             assert_eq!(outcome, asks);
             s.assert_untouched();
@@ -858,7 +985,7 @@ mod tests {
         LocalFs
             .set_attrs(&s.from, None, Some(1_600_000_000))
             .unwrap();
-        assert_eq!(s.copy(How::InPlace), DONE);
+        assert_eq!(s.copy(How::InPlace(None)), DONE);
         s.assert_copied();
         let meta = LocalFs.stat(&s.to).unwrap();
         assert_eq!((meta.mode, meta.mtime), (Some(0o640), Some(1_600_000_000)));
@@ -868,7 +995,7 @@ mod tests {
     fn in_place_with_an_unreadable_source() {
         let mut s = setup_old();
         s.src.faults().fail_read_after = Some((0, full()));
-        assert_eq!(s.copy(How::InPlace), failed(full()));
+        assert_eq!(s.copy(How::InPlace(None)), failed(full()));
         s.assert_untouched();
     }
 
@@ -876,7 +1003,7 @@ mod tests {
     fn in_place_leaves_no_tail() {
         let mut s = setup();
         put(&s.to, &[1; 500_000], 0o640);
-        assert_eq!(s.copy(How::InPlace), DONE);
+        assert_eq!(s.copy(How::InPlace(None)), DONE);
         s.assert_copied();
     }
 
@@ -887,7 +1014,7 @@ mod tests {
         symlink(&s.from, &soft);
         for to in [hard, soft, s.from.clone()] {
             s.to = to;
-            for how in [How::InPlace, How::Replace] {
+            for how in [How::InPlace(None), How::Replace(None)] {
                 assert_eq!(s.copy(how), DONE);
                 assert!(get(&s.from) == s.data && get(&s.to) == s.data);
             }
@@ -901,7 +1028,7 @@ mod tests {
         s.to = s.folder.join(b"hard");
         std::fs::hard_link(os(&s.from), os(&s.to)).unwrap();
         s.dst.faults().fail_write_after = Some((100 * 1024, full()));
-        assert_eq!(s.copy(How::InPlace), failed(full()));
+        assert_eq!(s.copy(How::InPlace(None)), failed(full()));
         assert!(get(&s.from) == s.data);
         onto_itself(setup());
     }
@@ -924,7 +1051,7 @@ mod tests {
             fail_rename: true,
             ..Faults::default()
         };
-        let e = s.copy(How::Replace).unwrap_err();
+        let e = s.copy(How::Replace(None)).unwrap_err();
         let leftover = e.leftover.unwrap();
         assert_eq!(leftover.parent(), Some(s.folder.clone()));
         let name = leftover.file_name();
@@ -936,13 +1063,13 @@ mod tests {
 
     #[test]
     fn failed_rename_keeps_old_file() {
-        for how in [How::Ask, How::Replace] {
+        for how in [How::Ask, How::Replace(None)] {
             let mut s = setup_old();
             if how == How::Ask {
                 LocalFs.remove(&s.to).unwrap();
             }
             s.dst.faults().fail_rename = true;
-            message(s.copy(how));
+            message(s.copy(how.clone()));
             match how {
                 How::Ask => assert!(s.names().is_empty()),
                 _ => s.assert_untouched(),
@@ -967,7 +1094,7 @@ mod tests {
         assert_eq!(s.copy(How::Ask), DONE);
         assert_eq!(mode(&s.to), 0o644);
         LocalFs.set_attrs(&s.to, Some(0o640), None).unwrap();
-        assert_eq!(s.copy(How::Replace), DONE);
+        assert_eq!(s.copy(How::Replace(None)), DONE);
         assert_eq!(mode(&s.to), 0o640);
     }
 
@@ -979,7 +1106,7 @@ mod tests {
             deny_remove: Some(b"target".to_vec()),
             ..Faults::default()
         };
-        assert_eq!(s.copy(How::Replace), failed(FsError::Denied));
+        assert_eq!(s.copy(How::Replace(None)), failed(FsError::Denied));
         s.assert_untouched();
     }
 
@@ -997,7 +1124,7 @@ mod tests {
         // The one that shows who will own the new file.
         let mut s = setup_old();
         s.dst.faults().deny_remove = Some(b".part".to_vec());
-        let e = s.copy(How::Replace).unwrap_err();
+        let e = s.copy(How::Replace(None)).unwrap_err();
         assert!(LocalFs.lstat(&e.leftover.unwrap()).is_ok());
         assert_eq!(s.names().len(), 2);
         assert_eq!(get(&s.to), OLD);
@@ -1007,10 +1134,10 @@ mod tests {
     fn file_over_folder() {
         for (how, linked) in [
             (How::Ask, false),
-            (How::Replace, false),
-            (How::InPlace, false),
-            (How::Replace, true),
-            (How::InPlace, true),
+            (How::Replace(None), false),
+            (How::InPlace(None), false),
+            (How::Replace(None), true),
+            (How::InPlace(None), true),
         ] {
             let mut s = setup();
             let dir = if linked {
@@ -1042,13 +1169,13 @@ mod tests {
         let link = s.folder.join(b"link");
         symlink(&socket, &link);
         let mut s = Setup { to: link, ..s };
-        for how in [How::Replace, How::InPlace] {
+        for how in [How::Replace(None), How::InPlace(None)] {
             assert!(message(s.copy(how)).contains("not a regular file"));
         }
         s.to = s.folder.join(b"target");
         for from in [socket.clone(), s.folder.clone()] {
             s.from = from;
-            assert!(message(s.copy(How::Replace)).contains("not a regular file"));
+            assert!(message(s.copy(How::Replace(None))).contains("not a regular file"));
         }
         assert_eq!(LocalFs.lstat(&socket).unwrap().kind, Kind::Other);
         assert_eq!(get(&s.to), OLD);
@@ -1057,7 +1184,7 @@ mod tests {
 
     #[test]
     fn missing_source() {
-        for how in [How::Replace, How::InPlace] {
+        for how in [How::Replace(None), How::InPlace(None)] {
             let mut s = setup_old();
             LocalFs.remove(&s.from).unwrap();
             assert_eq!(s.copy(how), failed(FsError::NotFound));
@@ -1084,17 +1211,17 @@ mod tests {
         let block = BLOCK as u64;
         // What was copied is not the file, neither the old one nor the new one.
         let mut s = setup_old();
-        message(copy_resizing(&mut s, How::Replace, 2 * block, 10));
+        message(copy_resizing(&mut s, How::Replace(None), 2 * block, 10));
         s.assert_untouched();
         // This is all of the shorter file.
         let mut s = setup_old();
         assert_eq!(
-            copy_resizing(&mut s, How::Replace, 2 * block, 2 * block),
+            copy_resizing(&mut s, How::Replace(None), 2 * block, 2 * block),
             DONE
         );
         assert!(get(&s.to) == s.data[..2 * BLOCK]);
         // A log that is being written to.
-        for how in [How::Replace, How::InPlace] {
+        for how in [How::Replace(None), How::InPlace(None)] {
             let mut s = setup_old();
             assert_eq!(copy_resizing(&mut s, how, 2 * block, 400_000), DONE);
             assert_eq!(get(&s.to).len(), 400_000);
@@ -1103,7 +1230,7 @@ mod tests {
         for len in [10, 2 * block] {
             let mut s = setup();
             put(&s.to, &[1; 500_000], 0o640);
-            message(copy_resizing(&mut s, How::InPlace, 2 * block, len));
+            message(copy_resizing(&mut s, How::InPlace(None), 2 * block, len));
             assert_eq!(get(&s.to).len(), 500_000);
         }
     }
@@ -1111,12 +1238,12 @@ mod tests {
     #[test]
     fn disconnected_target() {
         let calls = |s: &Setup| s.dst.faults().calls_when_disconnected;
-        for how in [How::Replace, How::InPlace] {
+        for how in [How::Replace(None), How::InPlace(None)] {
             let mut s = setup_old();
             s.dst.faults().fail_write_after = Some((100 * 1024, gone()));
-            let e = s.copy(how).unwrap_err();
+            let e = s.copy(how.clone()).unwrap_err();
             assert_eq!((e.error, calls(&s)), (gone(), 0));
-            if how == How::Replace {
+            if how == How::Replace(None) {
                 assert!(LocalFs.lstat(&e.leftover.unwrap()).is_ok());
                 assert_eq!(get(&s.to), OLD);
             } else {
@@ -1125,7 +1252,7 @@ mod tests {
         }
         let mut s = setup_old();
         s.dst.faults().fail_attrs = Some(gone());
-        let e = s.copy(How::Replace).unwrap_err();
+        let e = s.copy(How::Replace(None)).unwrap_err();
         assert_eq!((e.error, calls(&s)), (gone(), 0));
         assert!(get(&e.leftover.unwrap()) == s.data);
         assert_eq!(get(&s.to), OLD);
@@ -1135,14 +1262,14 @@ mod tests {
     fn failed_attributes_are_a_warning() {
         let mut s = setup_old();
         s.dst.faults().fail_attrs = Some(FsError::Denied);
-        let text = warning(s.copy(How::Replace));
+        let text = warning(s.copy(How::Replace(None)));
         assert!(text.contains("permissions") && text.contains("time"));
         s.assert_copied();
-        let text = warning(s.copy(How::InPlace));
+        let text = warning(s.copy(How::InPlace(None)));
         assert!(!text.contains("permissions") && text.contains("time"));
         // Everything is written by then.
         s.dst.faults().fail_attrs = Some(gone());
-        assert!(warning(s.copy(How::InPlace)).contains("time"));
+        assert!(warning(s.copy(How::InPlace(None))).contains("time"));
         s.assert_copied();
     }
 
@@ -1172,7 +1299,7 @@ mod tests {
         put(&real, OLD, 0o640);
         symlink(&real, &s.to);
         assert!(matches!(s.copy(How::Ask), Ok(Outcome::Exists { .. })));
-        for how in [How::Replace, How::InPlace] {
+        for how in [How::Replace(None), How::InPlace(None)] {
             assert_eq!(s.copy(how), DONE);
             assert!(get(&real) == s.data);
             assert_eq!(mode(&real), 0o640);
@@ -1184,20 +1311,20 @@ mod tests {
         // A longer file.
         LocalFs.remove(&real).unwrap();
         put(&real, &vec![1; s.data.len() + 100_000], 0o640);
-        assert_eq!(s.copy(How::InPlace), DONE);
+        assert_eq!(s.copy(How::InPlace(None)), DONE);
         assert!(get(&real) == s.data);
         LocalFs.remove(&real).unwrap();
         put(&real, OLD, 0o640);
 
         let cancel = AtomicBool::new(false);
-        let outcome = s.copy_with(How::Replace, &cancel, |n| {
+        let outcome = s.copy_with(How::Replace(None), &cancel, |n| {
             cancel.store(n > 1 << 20, Ordering::Relaxed);
         });
         assert_eq!(outcome, failed(FsError::Cancelled));
         assert_eq!(get(&real), OLD);
         assert_eq!(s.names(), [b"real".to_vec(), b"target".to_vec()]);
         // The connection is still in step.
-        assert_eq!(s.copy(How::Replace), DONE);
+        assert_eq!(s.copy(How::Replace(None)), DONE);
         assert!(get(&real) == s.data);
     }
 

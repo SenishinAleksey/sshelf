@@ -103,7 +103,8 @@ pub struct Item {
     pub size: u64,
     pub done: u64,
     pub state: State,
-    /// A temporary file that a cancelled copy may have left behind.
+    /// The last temporary file that a cancelled copy, or one before a retry, may
+    /// have left behind.
     pub leftover: Option<FsPath>,
 }
 
@@ -181,7 +182,8 @@ struct Slot {
     how: How,
     /// Find a free number for the name.
     auto_number: bool,
-    /// The user typed the name: do not apply an answer for all to it.
+    /// The user typed the name: whatever has it, ask, and do not apply an answer for
+    /// all to it.
     typed: bool,
     /// The target before an answer changed its name.
     first_to: Option<FsPath>,
@@ -220,15 +222,24 @@ impl Slot {
         }
     }
 
-    fn apply(&mut self, a: &Answer) {
+    /// `all`: the user has not seen what it is about.
+    fn apply(&mut self, a: &Answer, all: bool) {
+        // What the user agrees to lose. A question about writing in place follows
+        // an answer that was about a version.
+        let seen = match (&self.item.state, &self.how) {
+            (State::Asking(Question::Exists { .. }), _) if all => None,
+            (State::Asking(Question::Exists { target, .. }), _) => Some(target.clone()),
+            (_, How::Replace(seen) | How::InPlace(seen)) => seen.clone(),
+            (_, How::Ask) => None,
+        };
         self.item.state = State::Waiting;
         self.typed = false;
         self.auto_number = false;
         self.how = How::Ask;
         match a {
             Answer::Skip => self.item.state = State::Skipped(SkipWhy::User),
-            Answer::Replace => self.how = How::Replace,
-            Answer::InPlace => self.how = How::InPlace,
+            Answer::Replace => self.how = How::Replace(seen),
+            Answer::InPlace => self.how = How::InPlace(seen),
             Answer::AutoNumber => self.auto_number = true,
             Answer::Rename(name) => {
                 self.typed = true;
@@ -249,9 +260,15 @@ impl Slot {
         if let Some(to) = self.first_to.take() {
             self.item.to = to;
         }
-        self.item.state = State::Waiting;
+        let old = std::mem::replace(&mut self.item.state, State::Waiting);
+        if let State::Failed {
+            leftover: Some(temp),
+            ..
+        } = old
+        {
+            self.item.leftover = Some(temp);
+        }
         self.item.done = 0;
-        self.item.leftover = None;
         self.measured = false;
         self.how = How::Ask;
         self.auto_number = false;
@@ -281,6 +298,7 @@ struct Group {
 /// What the worker is busy with.
 struct Current {
     id: u64,
+    host: String,
     attempt: u64,
     cancel: Arc<AtomicBool>,
     /// There is a connection and the work has begun.
@@ -301,6 +319,7 @@ struct Job {
     to: FsPath,
     how: How,
     auto_number: bool,
+    typed: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -521,16 +540,17 @@ impl Items {
             s.item.done = 0;
         });
         self.speed.begin(Instant::now());
+        let slot = self.slots.get(&id)?;
         let cancel = Arc::new(AtomicBool::new(false));
         self.current = Some(Current {
             id,
+            host: slot.item.host.clone(),
             attempt,
             cancel: cancel.clone(),
             attached: false,
             kill: None,
             killed: false,
         });
-        let slot = self.slots.get(&id)?;
         Some(Job {
             id,
             attempt,
@@ -540,8 +560,9 @@ impl Items {
             dir: slot.item.dir,
             from: slot.item.from.clone(),
             to: slot.item.to.clone(),
-            how: slot.how,
+            how: slot.how.clone(),
             auto_number: slot.auto_number,
+            typed: slot.typed,
             cancel,
         })
     }
@@ -555,7 +576,9 @@ impl Items {
         }
     }
 
-    fn finish(&mut self, id: u64, cancelled: bool, result: Result<Ended, CopyError>) {
+    fn finish(&mut self, current: &Current, result: Result<Ended, CopyError>) {
+        let id = current.id;
+        let cancelled = current.cancel.load(Ordering::Relaxed);
         let ended = match result {
             // Too late to cancel: the file is in its place.
             Ok(Ended::Copied { to, bytes, warning }) => {
@@ -569,7 +592,7 @@ impl Items {
             result if cancelled => {
                 let leftover = result.err().and_then(|e| e.leftover);
                 return self.update(id, |s| {
-                    s.item.leftover = leftover;
+                    s.item.leftover = leftover.or(s.item.leftover.take());
                     s.item.state = State::Cancelled;
                 });
             }
@@ -577,7 +600,7 @@ impl Items {
             Err(CopyError { error, leftover }) => {
                 let message = error.to_string();
                 if matches!(error, FsError::Disconnected(_)) {
-                    self.fail_waiting(id, &message, false);
+                    self.fail_waiting(&current.host, &message, false);
                 }
                 let needs_login = false;
                 let state = State::Failed {
@@ -609,7 +632,7 @@ impl Items {
         let ask_again = slot.typed && class != Class::InPlace;
         let known = self.answers.get(&(slot.item.batch, class));
         match known.filter(|_| !ask_again).cloned() {
-            Some(a) => self.update(id, |s| s.apply(&a)),
+            Some(a) => self.update(id, |s| s.apply(&a, true)),
             None => self.update(id, |s| {
                 s.item.done = 0;
                 s.item.state = State::Asking(q);
@@ -663,11 +686,7 @@ impl Items {
         self.slots.remove(&id);
     }
 
-    /// Fails what waits for the same host as `id`.
-    fn fail_waiting(&mut self, id: u64, message: &str, needs_login: bool) {
-        let Some(host) = self.slots.get(&id).map(|s| s.item.host.clone()) else {
-            return;
-        };
+    fn fail_waiting(&mut self, host: &str, message: &str, needs_login: bool) {
         let ids = self.waiting.iter().flat_map(|index| index.values());
         let same = |id: &u64| self.slots.get(id).is_some_and(|s| s.item.host == host);
         for id in ids.copied().filter(same).collect::<Vec<_>>() {
@@ -681,21 +700,23 @@ impl Items {
     }
 
     fn connect_failed(&mut self, job: &Job, e: ConnectError) {
+        // It was cancelled in the meantime. What was added since then deserves an
+        // attempt of its own.
+        if !self.is_current(job.attempt) {
+            return;
+        }
         let (message, needs_login) = match e {
             ConnectError::NeedsTerminal => ("the host needs a login in the terminal".into(), true),
             ConnectError::Failed(why) => (why, false),
         };
-        self.fail_waiting(job.id, &message, needs_login);
-        // Unless it was cancelled in the meantime.
-        if self.is_current(job.attempt) {
-            self.current = None;
-            let state = State::Failed {
-                message,
-                leftover: None,
-                needs_login,
-            };
-            self.set_state(job.id, state);
-        }
+        self.fail_waiting(&job.host, &message, needs_login);
+        self.current = None;
+        let state = State::Failed {
+            message,
+            leftover: None,
+            needs_login,
+        };
+        self.set_state(job.id, state);
     }
 
     fn is_current(&self, attempt: u64) -> bool {
@@ -715,7 +736,7 @@ impl Items {
         }
         // One name cannot be for all.
         if !all || matches!(a, Answer::Rename(_)) {
-            return self.update(id, |s| s.apply(a));
+            return self.update(id, |s| s.apply(a, false));
         }
         self.answers.insert((batch, class), a.clone());
         let same = |id: &u64| {
@@ -731,7 +752,7 @@ impl Items {
             .filter(same)
             .collect::<Vec<_>>()
         {
-            self.update(id, |s| s.apply(a));
+            self.update(id, |s| s.apply(a, true));
         }
     }
 
@@ -774,7 +795,8 @@ impl Items {
 
     fn retry(&mut self, id: u64) {
         let ended = |s: &Slot| matches!(s.item.state, State::Failed { .. } | State::Cancelled);
-        if self.slots.get(&id).is_some_and(ended) {
+        // Nobody would copy it after `stop`.
+        if !self.stop && self.slots.get(&id).is_some_and(ended) {
             self.update(id, Slot::start_over);
         }
     }
@@ -879,7 +901,7 @@ impl Shared {
         let lost = matches!(&result, Err(e) if matches!(e.error, FsError::Disconnected(_)));
         // `kill` takes effect later, so a killed connection may still seem alive.
         let usable = !current.killed && !lost;
-        st.finish(current.id, current.cancel.load(Ordering::Relaxed), result);
+        st.finish(&current, result);
         self.changed.notify_all();
         usable
     }
@@ -1163,7 +1185,7 @@ impl Worker {
                 cancel: &job.cancel,
                 progress: &mut progress,
             };
-            match copy_file(src, &job.from, dst, &to, job.how, ctl)? {
+            match copy_file(src, &job.from, dst, &to, job.how.clone(), ctl)? {
                 Outcome::Done { warning } => return Ok(Ended::Copied { to, bytes, warning }),
                 Outcome::Exists { .. } if job.auto_number => job.check()?,
                 Outcome::Exists { source, target } => {
@@ -1225,7 +1247,8 @@ fn list(job: &Job, src: &mut dyn Fs, dst: &mut dyn Fs) -> Result<Ended, FsError>
         };
         match there {
             Some(_) if job.auto_number => continue,
-            Some(target) if target.kind != Kind::Dir => {
+            // Whoever types another name wants another folder, not to add to one.
+            Some(target) if job.typed || target.kind != Kind::Dir => {
                 return Ok(Ended::Asks(Question::Exists { source, target }));
             }
             _ => {}
@@ -2289,6 +2312,131 @@ mod tests {
         let sources = vec![(p("/a/3"), false)];
         shared.lock().add("h", Direction::Upload, sources, p("/b"));
         assert_eq!(state(now), (0, 0, 1, true));
+    }
+
+    #[test]
+    fn changed_target_is_asked_about_again() {
+        let s = setup();
+        let sources = s.sources(&["f", "g"]);
+        put(&s.target("f"), b"old");
+        put(&s.target("g"), b"old");
+        let q = local_queue();
+        s.upload(&q, sources);
+        settle(&q);
+        put(&s.target("f"), b"newer than the question");
+        answer(&q, "f", Answer::Replace, false);
+        answer(&q, "g", Answer::Replace, false);
+        settle(&q);
+        match item(&q, "f").state {
+            State::Asking(Question::Exists { target, .. }) => assert_eq!(target.size, 23),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(get(&s.target("f")), b"newer than the question");
+        assert_eq!(item(&q, "g").state, DONE);
+        answer(&q, "f", Answer::Replace, false);
+        settle(&q);
+        assert_eq!(get(&s.target("f")), b"f");
+        assert_eq!(names(&s.b), ["f", "g"]);
+    }
+
+    #[test]
+    fn in_place_answer_is_for_the_version_seen() {
+        let s = setup();
+        let sources = s.sources(&["f"]);
+        put(&s.target("f"), b"old");
+        let (q, faults) = faulty_queue();
+        faults.lock().unwrap().deny_create = true;
+        s.upload(&q, sources);
+        settle(&q);
+        answer(&q, "f", Answer::Replace, false);
+        settle(&q);
+        assert!(matches!(
+            item(&q, "f").state,
+            State::Asking(Question::InPlace(_))
+        ));
+        put(&s.target("f"), b"newer");
+        answer(&q, "f", Answer::InPlace, false);
+        settle(&q);
+        assert!(asks(&item(&q, "f")));
+        assert_eq!(get(&s.target("f")), b"newer");
+    }
+
+    #[test]
+    fn renamed_folder_does_not_merge() {
+        let s = setup();
+        let mut sources = s.sources(&["plain"]);
+        put(&s.target("plain"), b"old");
+        let d = s.a.join(b"d");
+        mkdir(&d);
+        put(&d.join(b"f"), b"new");
+        put(&s.target("d"), b"a file");
+        sources.push((d, true));
+        for name in ["taken", "taken (1)"] {
+            mkdir(&s.target(name));
+            put(&s.target(name).join(b"f"), b"old");
+        }
+        let q = local_queue();
+        s.upload(&q, sources);
+        settle(&q);
+        answer(&q, "plain", Answer::Replace, true);
+        answer(&q, "d", Answer::Rename(b"taken".to_vec()), false);
+        settle(&q);
+        for a in [Answer::Replace, Answer::InPlace] {
+            answer(&q, "d", a, false);
+            let i = item(&q, "d");
+            assert!(asks(&i));
+            assert_eq!(i.to, s.target("taken"));
+        }
+        answer(&q, "d", Answer::AutoNumber, false);
+        settle(&q);
+        assert_eq!(get(&s.target("taken (2)/f")), b"new");
+        assert_eq!(get(&s.target("taken/f")), b"old");
+        assert_eq!(get(&s.target("taken (1)/f")), b"old");
+    }
+
+    #[test]
+    fn retry_after_shutdown_is_ignored() {
+        let s = setup();
+        let mut q = local_queue();
+        s.upload(&q, vec![(s.a.join(b"missing"), false)]);
+        failure(&settle(&q)[0]);
+        assert!(q.shutdown(LIMIT));
+        q.retry(item(&q, "missing").id);
+        failure(&item(&q, "missing"));
+    }
+
+    #[test]
+    fn stale_login_failure_hits_nobody() {
+        let s = setup();
+        let sources = s.sources(&["1", "2"]);
+        let shared = Shared::new(LIMIT);
+        let mut st = shared.lock();
+        st.add("h", Direction::Upload, sources[..1].to_vec(), s.b.clone());
+        let job = st.next().unwrap();
+        st.cancel(job.id);
+        st.add("h", Direction::Upload, sources[1..].to_vec(), s.b.clone());
+        st.connect_failed(&job, ConnectError::Failed("old".into()));
+        let states: Vec<_> = st.page(0, 2).0.into_iter().map(|i| i.state).collect();
+        assert_eq!(states, [State::Cancelled, State::Waiting]);
+    }
+
+    #[test]
+    fn retry_keeps_the_leftover_in_sight() {
+        let s = setup();
+        let (q, faults) = faulty_queue();
+        let lost = FsError::Disconnected("lost".into());
+        faults.lock().unwrap().fail_write_after = Some((0, lost));
+        s.upload(&q, s.sources(&["f"]));
+        settle(&q);
+        let State::Failed { leftover, .. } = item(&q, "f").state else {
+            panic!("not failed");
+        };
+        assert!(leftover.is_some());
+        *faults.lock().unwrap() = Faults::default();
+        q.retry(item(&q, "f").id);
+        settle(&q);
+        let i = item(&q, "f");
+        assert_eq!((i.state, i.leftover), (DONE, leftover));
     }
 
     #[test]
