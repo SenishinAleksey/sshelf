@@ -53,6 +53,8 @@ pub struct Faults {
     pub disconnected: bool,
     /// How many calls were made after that.
     pub calls_when_disconnected: u32,
+    /// How many calls were made in all.
+    pub calls: u32,
 }
 
 /// A filesystem that fails on demand. `faults` can be cloned and changed after
@@ -82,6 +84,7 @@ impl FaultyFs {
     /// Every call starts here.
     fn enter(&self) -> Result<MutexGuard<'_, Faults>, FsError> {
         let mut faults = self.faults();
+        faults.calls += 1;
         if faults.disconnected {
             faults.calls_when_disconnected += 1;
             return Err(gone());

@@ -328,14 +328,17 @@ enum Stop {
 struct Folder {
     path: FsPath,
     /// What is left to delete in it.
-    names: std::vec::IntoIter<Vec<u8>>,
+    contents: std::vec::IntoIter<(Vec<u8>, Kind)>,
     /// Why it cannot become empty, if that is known.
     obstacle: Option<FsError>,
 }
 
-/// Other programs may change the tree meanwhile. A path given to the filesystem
-/// must not lead through a link that has taken the place of a folder, so the folder
-/// is checked before each object in it.
+/// Other programs may change the tree meanwhile. Each folder is checked once, when
+/// it is entered: a link that has taken its place by then is not followed. If that
+/// happens later, while its own files are being deleted, files with the remaining
+/// names are removed where the link leads. SFTP has only paths, so checking before
+/// each file would make this less likely, not impossible, and cost three times as
+/// many requests.
 struct Deletion<'a> {
     fs: &'a mut dyn Fs,
     cancel: &'a AtomicBool,
@@ -361,23 +364,26 @@ impl Deletion<'_> {
     fn delete(&mut self, chosen: FsPath) -> Result<(), Stop> {
         self.check_cancel()?;
         let mut open: Vec<Folder> = Vec::new();
-        match locate(self.fs, &chosen).and_then(|p| self.remove_or_enter(p)) {
+        match self.start(&chosen) {
             Ok(folder) => open.extend(folder),
             Err(e) => self.failed(chosen, e)?,
         }
-        while let Some(mut folder) = open.pop() {
+        while let Some(folder) = open.last_mut() {
             self.check_cancel()?;
-            let (path, result) = match check_in_place(self.fs, &folder.path) {
-                // Nothing in there is ours any more.
-                Err(e) => (folder.path, Err(e)),
-                Ok(()) => match folder.names.next() {
-                    Some(name) => {
-                        let path = folder.path.join(&name);
-                        open.push(folder);
-                        (path.clone(), self.remove_or_enter(path))
-                    }
-                    None => (folder.path.clone(), self.leave(folder).map(|()| None)),
-                },
+            let (path, result) = match folder.contents.next() {
+                Some((name, Kind::Dir)) => {
+                    let path = folder.path.join(&name);
+                    (path.clone(), self.enter(path).map(Some))
+                }
+                Some((name, _)) => {
+                    let path = folder.path.join(&name);
+                    let removed = self.remove(&path);
+                    (path, removed.map(|()| None))
+                }
+                None => {
+                    let Some(folder) = open.pop() else { break };
+                    (folder.path.clone(), self.leave(folder).map(|()| None))
+                }
             };
             match result {
                 Ok(entered) => open.extend(entered),
@@ -394,31 +400,48 @@ impl Deletion<'_> {
         Ok(())
     }
 
-    /// Removes anything but a folder, which is returned with its contents.
-    fn remove_or_enter(&mut self, path: FsPath) -> Result<Option<Folder>, FsError> {
-        if self.fs.lstat(&path)?.kind != Kind::Dir {
-            self.fs.remove(&path)?;
-            self.removed();
-            return Ok(None);
+    /// The kind of a chosen object may be out of date, so it is looked up.
+    fn start(&mut self, chosen: &FsPath) -> Result<Option<Folder>, FsError> {
+        let path = locate(self.fs, chosen)?;
+        match self.fs.lstat(&path)?.kind {
+            Kind::Dir => self.enter(path).map(Some),
+            _ => self.remove(&path).map(|()| None),
         }
+    }
+
+    /// Anything but a folder; if it has become one, the filesystem refuses.
+    fn remove(&mut self, path: &FsPath) -> Result<(), FsError> {
+        self.fs.remove(path)?;
+        self.removed();
+        Ok(())
+    }
+
+    fn enter(&mut self, path: FsPath) -> Result<Folder, FsError> {
         let (entries, obstacle) = match self.fs.list(&path) {
             Ok(entries) => (entries, None),
             Err(e @ (FsError::Disconnected(_) | FsError::NotFound)) => return Err(e),
             // It may be empty, and then it can be removed all the same.
             Err(e) => (Vec::new(), Some(e)),
         };
-        // `list` follows a link that has just taken its place. `check_in_place`
-        // finds that too, unless the server resolves paths without looking at them.
+        // After listing, which follows a link that has just taken its place. Both
+        // checks: some servers resolve paths without looking at the disk, and
+        // `lstat` does not see a link further up.
         if self.fs.lstat(&path)?.kind != Kind::Dir {
             return Err(other(MOVED));
         }
-        let names = entries.into_iter().map(|e| e.name);
-        let names: Vec<_> = names.filter(|n| valid_name(n)).collect();
-        Ok(Some(Folder {
+        check_in_place(self.fs, &path)?;
+        let mut contents: Vec<_> = entries
+            .into_iter()
+            .filter(|e| valid_name(&e.name))
+            .map(|e| (e.name, e.meta.kind))
+            .collect();
+        // Folders last, so that files are removed right after the check.
+        contents.sort_by_key(|(_, kind)| *kind == Kind::Dir);
+        Ok(Folder {
             path,
-            names: names.into_iter(),
+            contents: contents.into_iter(),
             obstacle,
-        }))
+        })
     }
 
     /// Removes a folder after its contents. If something is left in it, the
@@ -867,18 +890,48 @@ mod tests {
     }
 
     #[test]
-    fn folder_above_replaced_by_a_link_while_deleting() {
+    fn folder_above_replaced_by_a_link_before_entering() {
         let b = bench();
-        b.make_many("dir/sub/deep", 3);
-        b.make_many("outside/deep", 3);
+        b.make(&["dir/sub/file", "dir/sub/deep/x"]);
+        b.make(&["outside/file", "outside/deep/x"]);
         let mut swap = b.swap("dir/sub");
+        // Files go first, so this is before `deep`.
         b.faults().after_remove = Some(Box::new(move |_| swap()));
         let (done, errors, _) = b.delete(&["dir"]);
         let left = b.paths(&["dir/sub/deep", "dir/sub", "dir"]);
         assert_eq!((done, failed(errors)), (1, left));
-        for i in 0..3 {
-            assert!(b.exists(&format!("outside/deep/{i}")));
-        }
+        assert!(b.exists("outside/file") && b.exists("outside/deep/x"));
+        assert!(b.exists("aside/deep/x"));
+    }
+
+    #[test]
+    fn file_that_became_a_folder_is_an_error() {
+        let b = bench();
+        b.make(&["dir/a", "dir/b"]);
+        let files = [b.at("dir/a"), b.at("dir/b")];
+        let mut replaced = false;
+        b.faults().after_remove = Some(Box::new(move |removed| {
+            let other = std_path(files.iter().find(|f| *f != removed).unwrap());
+            if !std::mem::replace(&mut replaced, true) {
+                std::fs::remove_file(&other).unwrap();
+                std::fs::create_dir(&other).unwrap();
+                std::fs::write(other.join("keep"), "x").unwrap();
+            }
+        }));
+        let (done, errors, _) = b.delete(&["dir"]);
+        assert_eq!((done, errors.len()), (1, 2));
+        assert!(b.exists("dir/a/keep") || b.exists("dir/b/keep"));
+    }
+
+    /// Every call is at least one round trip to the server.
+    #[test]
+    fn one_call_per_file() {
+        let b = bench();
+        b.make_many("dir", 10);
+        b.make_many("dir/sub", 10);
+        assert_eq!(b.delete(&["dir"]), (22, vec![], false));
+        // Two for the chosen object; for a folder list, lstat, realpath and rmdir.
+        assert_eq!(b.faults().calls, 2 + 2 * 4 + 20);
     }
 
     #[test]

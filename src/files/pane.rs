@@ -154,17 +154,27 @@ impl Pane {
         }
     }
 
-    /// What an action applies to: the marked entries, or without any the current
-    /// one. Only what is visible, and never "..".
+    /// What an action applies to: the marked entries that are visible, or the current
+    /// one if nothing is marked at all. Never "..". Nothing if all the marks are out
+    /// of sight, see `hidden_marks`: they must not turn into another file.
     pub fn targets(&self) -> Vec<&Entry> {
-        let marked: Vec<&Entry> = self
-            .visible()
-            .filter(|e| self.marks.contains(&e.name))
-            .collect();
-        match marked.is_empty() {
+        match self.marks.is_empty() {
             true => self.current().into_iter().collect(),
-            false => marked,
+            false => self.visible_marked().collect(),
         }
+    }
+
+    /// How many marked entries the filter or the hidden files setting keeps out of
+    /// sight, and so out of `targets`.
+    pub fn hidden_marks(&self) -> usize {
+        // A broken server may list a name twice.
+        self.marks
+            .len()
+            .saturating_sub(self.visible_marked().count())
+    }
+
+    fn visible_marked(&self) -> impl Iterator<Item = &Entry> {
+        self.visible().filter(|e| self.marks.contains(&e.name))
     }
 
     /// Marks or unmarks the current entry; the cursor stays.
@@ -423,12 +433,12 @@ mod tests {
         mark(&mut pane, "a");
         assert_eq!(targets(&pane), [".env", "a"]);
         pane.set_hidden(false);
-        assert_eq!(targets(&pane), ["a"]);
+        assert_eq!((targets(&pane), pane.hidden_marks()), (vec!["a".into()], 1));
         pane.set_filter("b".into());
         pane.cursor = 1;
-        assert_eq!(targets(&pane), ["b"], "no mark in sight: the current file");
-        pane.cursor = 0;
-        assert!(pane.targets().is_empty());
+        assert_eq!(current(&pane).unwrap(), "b");
+        assert!(pane.targets().is_empty(), "marks turned into another file");
+        assert_eq!(pane.hidden_marks(), 2);
         // Inverting does not touch what is out of sight either.
         pane.invert_marks();
         pane.set_filter(String::new());
