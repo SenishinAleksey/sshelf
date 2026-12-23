@@ -100,6 +100,29 @@ fn set_mtime(path: &Path, secs: i64) -> Result<(), FsError> {
     Ok(())
 }
 
+/// The second half of a rename by hard link: `to` is linked, and `unlinked` is
+/// what removing `from` returned.
+fn unlinked_source(from: &Path, to: &Path, unlinked: io::Result<()>) -> Result<(), FsError> {
+    let Err(e) = unlinked else {
+        return Ok(());
+    };
+    // Already gone (another process, or NFS repeating an unlink that worked), so
+    // `to` may be the last link to the data.
+    if e.kind() == io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    match fs::symlink_metadata(from) {
+        // Still there: take the new name back.
+        Ok(_) => {
+            let _ = fs::remove_file(to);
+            Err(e.into())
+        }
+        Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(()),
+        // Cannot tell: two names are better than none.
+        Err(_) => Err(e.into()),
+    }
+}
+
 struct LocalWriter(File);
 
 impl Write for LocalWriter {
@@ -114,10 +137,10 @@ impl Write for LocalWriter {
 
 impl FileWriter for LocalWriter {
     fn finish(self: Box<Self>) -> Result<(), FsError> {
-        // Some filesystems (NFS, quotas) report a failed write only now, and
-        // closing on drop would swallow it. The data must also be on disk before
-        // a rename puts it over the old file.
-        self.0.sync_all()?;
+        // No fsync, as with `cp`: one per file would make a folder of small files
+        // crawl. An error that a network filesystem keeps until `close` is lost.
+        let mut file = self.0;
+        file.flush()?;
         Ok(())
     }
 }
@@ -201,13 +224,7 @@ impl Fs for LocalFs {
         let (from, to) = (to_std(from)?, to_std(to)?);
         // A hard link fails if the name is taken, with no window for a race.
         match fs::hard_link(&from, &to) {
-            Ok(()) => {
-                if let Err(e) = fs::remove_file(&from) {
-                    let _ = fs::remove_file(&to);
-                    return Err(e.into());
-                }
-                Ok(())
-            }
+            Ok(()) => unlinked_source(&from, &to, fs::remove_file(&from)),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -216,7 +233,9 @@ impl Fs for LocalFs {
             {
                 Err(e.into())
             }
-            // A folder, or a filesystem without hard links: check, then rename.
+            // No hard link to be had: a folder, a filesystem without them, or a
+            // refusal (EPERM from fs.protected_hardlinks, `PermissionDenied`).
+            // Check, then rename.
             Err(_) => match fs::symlink_metadata(&to) {
                 Ok(_) => Err(FsError::Exists),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(fs::rename(from, to)?),
@@ -342,6 +361,30 @@ mod tests {
             LocalFs.rename_new(&d, &root.join(b"g")),
             Err(FsError::NotFound)
         );
+    }
+
+    #[test]
+    fn rename_keeps_the_destination_when_the_source_is_already_gone() {
+        let (_d, root) = setup();
+        let (a, b) = (root.join(b"a"), root.join(b"b"));
+        let (from, to) = (to_std(&a).unwrap(), to_std(&b).unwrap());
+        let failed = |k: io::ErrorKind| Err(io::Error::from(k));
+        put(&b, b"data");
+
+        // `to` may be the last link to the data.
+        for k in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            assert_eq!(unlinked_source(&from, &to, failed(k)), Ok(()));
+            assert_eq!(get(&b), b"data");
+        }
+        // A file that took the old name meanwhile is not the source.
+        put(&a, b"newcomer");
+        let gone = failed(io::ErrorKind::NotFound);
+        assert_eq!(unlinked_source(&from, &to, gone), Ok(()));
+        assert_eq!(get(&b), b"data");
+        // The source is still there: undo the link.
+        let denied = failed(io::ErrorKind::PermissionDenied);
+        assert_eq!(unlinked_source(&from, &to, denied), Err(FsError::Denied));
+        assert_eq!(names(&root), [b"a".to_vec()]);
     }
 
     #[test]
