@@ -13,6 +13,14 @@ pub enum SortBy {
     Date,
 }
 
+/// Why something did not work. Both are safe to draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub reason: String,
+    /// The folder that cannot be read, if it is about one.
+    pub folder: Option<String>,
+}
+
 /// `cursor` and `offset` are rows as in `rows`, so ".." counts.
 pub struct Pane {
     /// Empty until the first listing.
@@ -22,7 +30,7 @@ pub struct Pane {
     /// Names, some of which may be out of sight now.
     pub marks: HashSet<Vec<u8>>,
     pub loading: bool,
-    pub error: Option<String>,
+    pub error: Option<Problem>,
     // What `order` depends on is changed only together with it.
     entries: Vec<Entry>,
     filter: String,

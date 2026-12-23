@@ -125,7 +125,8 @@ pub struct External {
     /// the user wants to read).
     pub pause: bool,
     pub session: bool,
-    /// Logs in to this host for the file manager.
+    /// Logs in to this host for the file manager. If that fails, waits for Enter as
+    /// `pause` does.
     pub login: Option<String>,
 }
 
@@ -1354,20 +1355,10 @@ impl App {
         self.mode = Mode::Files(Box::new(m));
     }
 
-    /// In the background, without questions. Ends with `FilesMsg::Login`.
+    /// In the background, without questions.
     fn log_in(&self, m: &mut Manager) {
-        m.connecting();
-        let (sessions, out) = (self.sessions.clone(), self.files_tx.clone());
-        let (manager, host) = (m.id, m.host.clone());
-        std::thread::spawn(move || {
-            let result = sessions.ensure(&host);
-            // Nobody listens when sshelf is about to exit.
-            let _ = out.send(FilesMsg::Login {
-                manager,
-                host,
-                result,
-            });
-        });
+        let ticket = self.sessions.ticket(&m.host);
+        m.log_in(Box::new(move || ticket.ensure()));
     }
 
     fn close_files(&mut self, m: &Manager) {
@@ -1380,12 +1371,13 @@ impl App {
             FilesMsg::Pane {
                 manager,
                 side,
+                worker,
                 reply,
             } => {
                 if let Mode::Files(m) = &mut self.mode
                     && m.id == manager
                 {
-                    m.on_reply(side, reply);
+                    m.on_reply(side, worker, reply);
                 }
             }
             FilesMsg::Login {
@@ -1394,11 +1386,6 @@ impl App {
                 result,
             } => {
                 let Some(m) = open_manager(&mut self.mode, &host) else {
-                    // It was closed before this login began, so that closing the
-                    // connection did not stop it.
-                    if result.is_ok() {
-                        self.sessions.close(&host);
-                    }
                     return;
                 };
                 if m.id != manager {
@@ -1743,11 +1730,10 @@ fn open_manager<'a>(mode: &'a mut Mode, host: &str) -> Option<&'a mut Manager> {
     }
 }
 
-/// Over a connection that is there. If the file manager is closed meanwhile, its
-/// thread drops the channel.
+/// Over a connection that is there.
 fn open_channel(sessions: &Sessions, m: &mut Manager) {
-    let (sessions, host) = (sessions.clone(), m.host.clone());
-    m.open_remote(Box::new(move || match sessions.open(&host) {
+    let ticket = sessions.ticket(&m.host);
+    m.open_remote(Box::new(move || match ticket.open() {
         Ok(channel) => Ok(Connection {
             fs: Box::new(channel.client),
             kill: Some(channel.kill),
@@ -1770,20 +1756,26 @@ fn own_keys(h: &HostEntry) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::files::manager::{Remote, Side};
+    use std::sync::mpsc::RecvTimeoutError;
 
-    /// An app with one host, and an ssh that only says why it failed.
+    /// An app with two hosts, and an ssh that is a shell script.
     struct Bench {
         _dir: tempfile::TempDir,
         app: App,
         ssh: PathBuf,
     }
 
+    /// With an ssh that only says why it failed.
     fn bench(ssh_says: &str) -> Bench {
+        bench_with(&saying(ssh_says))
+    }
+
+    fn bench_with(ssh_script: &str) -> Bench {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         std::fs::write(at("config"), "Host web-1\nHost web-2\n").unwrap();
         let ssh = at("ssh");
-        script(&ssh, ssh_says);
+        script(&ssh, ssh_script);
         let settings = Settings {
             ssh_bin: ssh.display().to_string(),
             ping_on_start: false,
@@ -1805,15 +1797,18 @@ mod tests {
 
     /// Written by another process: if this one had it open, a child that another
     /// test starts at that moment would too, and it could not be run.
-    fn script(ssh: &std::path::Path, says: &str) {
-        let write = "printf '#!/bin/sh\\necho \"%s\" >&2\\nexit 255\\n' \"$2\" > \"$1.new\" \\
-                     && chmod 755 \"$1.new\" && mv \"$1.new\" \"$1\"";
+    fn script(ssh: &std::path::Path, body: &str) {
+        let write = r#"printf %s "$2" > "$1.new" && chmod 755 "$1.new" && mv "$1.new" "$1""#;
         let written = std::process::Command::new("sh")
             .args(["-c", write, "sh"])
             .arg(ssh)
-            .arg(says)
+            .arg(format!("#!/bin/sh\n{body}\n"))
             .status();
         assert!(written.unwrap().success());
+    }
+
+    fn saying(text: &str) -> String {
+        format!("echo '{text}' >&2; exit 255")
     }
 
     const REFUSED: &str = "me@web-1: Permission denied (publickey,password).";
@@ -1838,6 +1833,53 @@ mod tests {
                 self.app.tick();
             }
         }
+    }
+
+    impl Bench {
+        /// Runs `act` and waits for all the threads it started for file managers.
+        fn threads_end(&mut self, act: impl FnOnce(&mut Bench)) {
+            let (tx, rx) = channel();
+            self.app.files_tx = tx;
+            act(self);
+            // Now only those threads have it.
+            self.app.files_tx = channel().0;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(_) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => panic!("a thread is still waiting for ssh"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closing_at_once_cancels_the_login() {
+        let mut b = bench_with("exec sleep 60");
+        b.threads_end(|b| {
+            for _ in 0..20 {
+                b.press(KeyCode::Char('x'));
+                b.press(KeyCode::Esc);
+            }
+        });
+    }
+
+    #[test]
+    fn closing_at_once_cancels_the_channel() {
+        let mut b = bench_with("exec sleep 60");
+        b.threads_end(|b| {
+            for _ in 0..20 {
+                b.press(KeyCode::Char('x'));
+                let manager = b.manager().id;
+                b.app.on_files(FilesMsg::Login {
+                    manager,
+                    host: "web-1".into(),
+                    result: Ok(()),
+                });
+                b.press(KeyCode::Esc);
+            }
+        });
     }
 
     fn link(app: &App) -> Option<&Remote> {
@@ -1902,7 +1944,7 @@ mod tests {
         b.app.on_files(login(first, "web-1", refused()));
         assert!(b.app.pending.is_none());
         // Nor does it speak for the next one.
-        script(&b.ssh, "Connection refused");
+        script(&b.ssh, &saying("Connection refused"));
         b.press(KeyCode::Down);
         b.press(KeyCode::Char('x'));
         let second = b.manager().id;
@@ -1916,6 +1958,7 @@ mod tests {
         b.app.on_files(FilesMsg::Pane {
             manager: first,
             side: Side::Remote,
+            worker: 1,
             reply: crate::files::worker::Reply::ListFailed { r#gen: 0, error },
         });
         assert_eq!(link(&b.app), Some(&Remote::Connecting));

@@ -193,7 +193,9 @@ fn run_external(terminal: &mut DefaultTerminal, app: &mut App, ext: External) ->
             (false, None)
         }
     };
-    if ext.pause || status.is_err() {
+    // What ssh said about a failed login is only here.
+    let login_failed = ext.login.is_some() && !ok;
+    if ext.pause || login_failed || status.is_err() {
         print!("\n\x1b[2mPress Enter to return to sshelf…\x1b[0m");
         let _ = stdout().flush();
         let mut s = String::new();

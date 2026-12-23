@@ -2,7 +2,7 @@
 
 use super::fs::{Entry, Kind};
 use super::manager::{Dialog, Feed, Manager, Remote, Side};
-use super::pane::{Pane, RowRef, SortBy, is_folder};
+use super::pane::{Pane, Problem, RowRef, SortBy, is_folder};
 use super::path::display_name;
 use crate::i18n::{Noun, count};
 use crate::input::TextArea;
@@ -25,6 +25,8 @@ const WITH_BOTH: u16 = 50;
 const SIZE_WIDTH: u16 = 6;
 /// "2026-12-22 14:30" and a space before it.
 const DATE_WIDTH: u16 = 17;
+/// With less of a path than this, it is better left out.
+const SHORTEST_PATH: usize = 6;
 /// A listing that takes longer is said to be loading.
 const SLOW: Duration = Duration::from_millis(300);
 
@@ -126,7 +128,7 @@ fn draw_pane(f: &mut Frame, m: &mut Manager, side: Side, dates: bool, t: &Theme)
     }
     let mut block = block.title(Line::from(title));
     if ready {
-        let (left, right) = summary(pane, feed, room, t);
+        let (left, right) = summary(pane, feed, m.is_stuck(side), room, t);
         block = block.title_bottom(left);
         if let Some(right) = right {
             block = block.title_bottom(right.alignment(Alignment::Right));
@@ -134,7 +136,7 @@ fn draw_pane(f: &mut Frame, m: &mut Manager, side: Side, dates: bool, t: &Theme)
     }
     f.render_widget(block, feed.area);
     if !ready {
-        return draw_link(f, &m.link, inner, t);
+        return draw_link(f, &m.link, m.is_stuck(side), inner, t);
     }
 
     let mut rows = inner;
@@ -159,15 +161,20 @@ fn draw_pane(f: &mut Frame, m: &mut Manager, side: Side, dates: bool, t: &Theme)
 }
 
 /// What stands in place of the entries while there is no connection.
-fn draw_link(f: &mut Frame, link: &Remote, area: Rect, t: &Theme) {
-    let lines = match link {
+fn draw_link(f: &mut Frame, link: &Remote, stuck: bool, area: Rect, t: &Theme) {
+    let mut lines = match link {
         Remote::Ready => return,
         Remote::Connecting => vec![Line::styled(tr!(fm_connecting), t.dim())],
-        Remote::Failed(why) => vec![
-            Line::styled(why.as_str(), Style::new().fg(t.err)),
-            Line::raw(""),
-            Line::styled(tr!(fm_retry), t.dim()),
-        ],
+        Remote::Failed(why) => vec![Line::styled(why.as_str(), Style::new().fg(t.err))],
+    };
+    if stuck || matches!(link, Remote::Failed(_)) {
+        lines.extend([Line::raw(""), Line::styled(tr!(fm_retry), t.dim())]);
+    }
+    // ratatui may wrap a line of wide characters one cell too late, and the second
+    // half of the last one would be on the border.
+    let area = Rect {
+        width: area.width.saturating_sub(1),
+        ..area
     };
     let text = Paragraph::new(lines).wrap(Wrap { trim: true });
     f.render_widget(text, area);
@@ -177,11 +184,17 @@ fn draw_link(f: &mut Frame, link: &Remote, area: Rect, t: &Theme) {
 fn summary(
     pane: &Pane,
     feed: &Feed,
+    stuck: bool,
     room: usize,
     t: &Theme,
 ) -> (Line<'static>, Option<Line<'static>>) {
     let (text, style) = if let Some(e) = &pane.error {
-        (e.clone(), Style::new().fg(t.err))
+        (problem(e, room.saturating_sub(2)), Style::new().fg(t.err))
+    } else if stuck {
+        let both = format!("{} {}", tr!(fm_loading), tr!(fm_retry));
+        let fits = util::width(&both) + 2 <= room;
+        let text = if fits { both } else { tr!(fm_retry).into() };
+        (text, Style::new().fg(t.warn))
     } else if pane.loading && feed.waited() >= SLOW {
         (tr!(fm_loading).to_string(), t.dim())
     } else if !pane.marks.is_empty() {
@@ -214,6 +227,19 @@ fn summary(
         Line::styled(left, style),
         fits.then(|| Line::styled(right, t.dim())),
     )
+}
+
+/// The reason in full if it fits, and as much of the folder as is left.
+fn problem(p: &Problem, room: usize) -> String {
+    let Some(folder) = &p.folder else {
+        return p.reason.clone();
+    };
+    let around = util::width(&tr!(err_cannot_read, "", p.reason));
+    let left = room.saturating_sub(around);
+    match left >= util::width(folder).min(SHORTEST_PATH) {
+        true => tr!(err_cannot_read, tail(folder, left), p.reason),
+        false => p.reason.clone(),
+    }
 }
 
 /// Only the entries that fit are looked at: there may be very many.
@@ -282,13 +308,15 @@ fn draw_goto(f: &mut Frame, input: &TextArea, t: &Theme) {
     let [prompt, text] =
         Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(line);
     f.render_widget(Span::styled("› ", t.accent()), prompt);
+    // It may have been pasted. Each character stays one, but its width may change.
+    let typed = display_name(input.value().as_bytes());
+    let before: String = typed.chars().take(input.col).collect();
+    let cursor = util::width(&before) as u16;
     // A long path scrolls with the cursor.
-    let hidden = input
-        .cursor_x()
-        .saturating_sub(text.width.saturating_sub(1));
-    f.render_widget(Paragraph::new(input.value()).scroll((0, hidden)), text);
+    let hidden = cursor.saturating_sub(text.width.saturating_sub(1));
+    f.render_widget(Paragraph::new(typed).scroll((0, hidden)), text);
     if !text.is_empty() {
-        f.set_cursor_position((text.x + input.cursor_x() - hidden, text.y));
+        f.set_cursor_position((text.x + cursor - hidden, text.y));
     }
     f.render_widget(Span::styled(tr!(fm_goto_hint), t.dim()), hint);
 }
@@ -417,6 +445,7 @@ fn utc(secs: i64) -> String {
 mod tests {
     use super::*;
     use crate::files::fs::{Kind, Meta};
+    use crate::files::manager::FilesMsg;
     use crate::files::path::FsPath;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -511,7 +540,10 @@ mod tests {
         let evil = "\x1b[2Jevil\u{202e}\n";
         let mut m = manager_with(vec![entry(evil, Kind::File, 1)]);
         m.remote.path = FsPath(evil.as_bytes().to_vec());
-        m.local.error = Some(crate::files::manager::safe(evil));
+        m.local.error = Some(Problem {
+            reason: crate::files::manager::safe(evil),
+            folder: Some(display_name(evil.as_bytes())),
+        });
         let mut screen = draw(&mut m, 100, 20).join("");
         m.fail(evil);
         screen += &draw(&mut m, 100, 20).join("");
@@ -535,14 +567,114 @@ mod tests {
     }
 
     #[test]
-    fn tiny_screens_do_not_panic() {
+    fn wide_failure_fits() {
         let mut m = manager();
-        for dialog in [KeyCode::Null, KeyCode::Char('?'), KeyCode::Char('g')] {
-            m.dialog = Dialog::None;
-            press(&mut m, dialog);
-            for (w, h) in [(1, 1), (3, 2), (10, 4), (50, 3), (200, 5)] {
-                draw(&mut m, w, h);
+        press(&mut m, KeyCode::Tab);
+        for text in [
+            "サーバーへの接続が拒否されました。".repeat(6),
+            "接続が拒否 されました ".repeat(8),
+            "接続接続接続接続接続 接続接続接続接続接続接続接続接続接続接続接続接続".into(),
+            "あ".repeat(12),
+            "ssh: あ".repeat(12),
+        ] {
+            m.fail(&text);
+            for w in 12..70 {
+                for line in &draw(&mut m, w, 12)[1..10] {
+                    assert!(line.ends_with('│'), "{w}: {line}");
+                }
             }
+        }
+    }
+
+    #[test]
+    fn reason_of_an_error_is_not_cut_off() {
+        let (tx, rx) = channel();
+        let start = (FsPath(Vec::new()), FsPath(Vec::new()));
+        let mut m = Manager::new(1, "web-1".into(), start, tx);
+        let step = |m: &mut Manager| {
+            let msg = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let FilesMsg::Pane {
+                side,
+                worker,
+                reply,
+                ..
+            } = msg
+            else {
+                panic!("no login was started");
+            };
+            m.on_reply(side, worker, reply);
+        };
+        m.open_local();
+        step(&mut m);
+        press(&mut m, KeyCode::Char('g'));
+        for c in format!("/{}/last", "long".repeat(30)).chars() {
+            press(&mut m, KeyCode::Char(c));
+        }
+        press(&mut m, KeyCode::Enter);
+        step(&mut m);
+        for (w, path) in [(100, "/last"), (49, "…/last"), (40, ""), (60, "")] {
+            let screen = draw(&mut m, w, 12);
+            assert!(
+                screen[10].contains("no such file or directory"),
+                "{w}: {}",
+                screen[10]
+            );
+            assert!(screen[10].contains(path), "{w}: {}", screen[10]);
+        }
+    }
+
+    #[test]
+    fn typed_path_is_drawn_safely() {
+        let cursor = |text: &str| {
+            let mut m = manager();
+            let mut input = TextArea::new(text);
+            input.col -= 1;
+            m.dialog = Dialog::Goto(input);
+            let theme = Theme::by_name("dusk", &Default::default());
+            let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            terminal.draw(|f| draw_manager(f, &mut m, &theme)).unwrap();
+            let at = terminal.get_cursor_position().unwrap();
+            let buffer = terminal.backend().buffer();
+            let line: String = (0..100).map(|x| buffer[(x, at.y)].symbol()).collect();
+            // The cursor is on the last character.
+            assert_eq!(buffer[at].symbol(), "z", "{line}");
+            line
+        };
+        assert!(cursor("a\u{202e}b\x1bz").contains("a\u{fffd}b\u{fffd}z"));
+        cursor("フォルダz");
+        cursor(&"\u{202e}/".repeat(60).replace("/", "/z"));
+    }
+
+    #[test]
+    fn tiny_screens_do_not_panic() {
+        let draw_all = |m: &mut Manager| {
+            for (w, h) in [(1, 1), (3, 2), (10, 4), (50, 3), (200, 5)] {
+                draw(m, w, h);
+            }
+        };
+        let keys = ["", "?", "g", "/", "/a", "*", ".*"];
+        for side in [KeyCode::Null, KeyCode::Tab] {
+            for keys in keys {
+                let mut m = manager();
+                press(&mut m, side);
+                for c in keys.chars() {
+                    press(&mut m, KeyCode::Char(c));
+                }
+                draw_all(&mut m);
+                m.link = Remote::Connecting;
+                draw_all(&mut m);
+                m.fail("Connection refused");
+                draw_all(&mut m);
+            }
+        }
+        let none = || FsPath(Vec::new());
+        let mut m = Manager::new(1, "web-1".into(), (none(), none()), channel().0);
+        for link in [Remote::Connecting, Remote::Ready] {
+            m.link = link;
+            m.active = Side::Local;
+            draw_all(&mut m);
+            m.active = Side::Remote;
+            draw_all(&mut m);
         }
     }
 

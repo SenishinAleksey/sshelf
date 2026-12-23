@@ -63,6 +63,26 @@ impl KillHandle {
 #[derive(Clone)]
 pub struct Sessions(Arc<Inner>);
 
+/// Permission to connect to a host until its next `close`. Take it before handing
+/// the work to a thread: a `close` that comes before the thread starts counts too.
+pub struct Ticket {
+    sessions: Sessions,
+    host: Arc<Host>,
+    epoch: u64,
+}
+
+impl Ticket {
+    /// `Sessions::ensure`, unless the host has been closed.
+    pub fn ensure(&self) -> Result<(), ConnectError> {
+        self.sessions.ensure_in(&self.host, self.epoch)
+    }
+
+    /// `Sessions::open`, unless the host has been closed.
+    pub fn open(&self) -> Result<Opened, ConnectError> {
+        self.sessions.open_in(&self.host, self.epoch)
+    }
+}
+
 struct Inner {
     ssh_bin: String,
     config: Option<PathBuf>,
@@ -145,12 +165,20 @@ impl Sessions {
         host.clone()
     }
 
+    pub fn ticket(&self, host: &str) -> Ticket {
+        let host = self.host(host);
+        let epoch = host.state.lock().unwrap().epoch;
+        Ticket {
+            sessions: self.clone(),
+            host,
+            epoch,
+        }
+    }
+
     /// Makes sure that there is a live connection to the host. Blocks for as long
     /// as the login takes; `close` cancels it.
     pub fn ensure(&self, host: &str) -> Result<(), ConnectError> {
-        let host = self.host(host);
-        let epoch = host.state.lock().unwrap().epoch;
-        self.ensure_in(&host, epoch)
+        self.ticket(host).ensure()
     }
 
     /// `ensure`, unless the host was closed since `epoch`.
@@ -202,18 +230,25 @@ impl Sessions {
     /// Opens a channel over the connection made by `ensure`. Blocks until the
     /// server answers; `close` cancels it.
     pub fn open(&self, host: &str) -> Result<Opened, ConnectError> {
-        let host = self.host(host);
-        let socket = self.0.shared.then(|| self.0.socket(&host)).flatten();
+        self.ticket(host).open()
+    }
+
+    /// `open`, unless the host was closed since `epoch`.
+    fn open_in(&self, host: &Host, epoch: u64) -> Result<Opened, ConnectError> {
+        let socket = self.0.shared.then(|| self.0.socket(host)).flatten();
         let args = self.0.channel_args(&host.name, socket);
         let mut cmd = background(&self.0.ssh_bin, &args);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let (proc, epoch) = {
+        let proc = {
             let mut st = host.state.lock().unwrap();
             self.0.check_open()?;
+            if st.epoch != epoch {
+                return Err(cancelled());
+            }
             let proc = self.0.spawn(&mut cmd)?;
             st.channels.retain(|c| c.strong_count() > 0);
             st.channels.push(Arc::downgrade(&proc));
-            (proc, st.epoch)
+            proc
         };
         let (r, w) = proc.streams();
         let e = match Client::new(Box::new(r), Box::new(w)) {
@@ -239,7 +274,7 @@ impl Sessions {
             // With a live master the text is not about the login, and a login in
             // the terminal has nothing to add. A dead one has to be cleared away
             // first, or that login would not become a master.
-            self.ensure_in(&host, epoch)?;
+            self.ensure_in(host, epoch)?;
             return Err(ConnectError::Failed(last_line(&stderr)));
         }
         Err(reason)
@@ -1030,6 +1065,31 @@ mod tests {
         assert!(s.0.ensure("h").is_err());
         assert!(s.0.open("h").is_err());
         assert!(!dir.path().join("ran").exists());
+    }
+
+    #[test]
+    fn a_ticket_ends_with_close() {
+        let (dir, s) = fake_ssh("touch $DIR/ran; exec sleep 60");
+        let ticket = s.0.ticket("h");
+        s.0.close("h");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ticket.ensure());
+            let _ = tx.send(ticket.open().map(drop));
+        });
+        for _ in 0..2 {
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            assert_eq!(result, Ok(Err(cancelled())));
+        }
+        assert!(!dir.path().join("ran").exists());
+        // A new one is good again, until the next `close`.
+        let ticket = s.0.ticket("h");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(ticket.ensure()));
+        eventually("ssh runs", || dir.path().join("ran").exists());
+        s.0.close("h");
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(result, Ok(Err(cancelled())));
     }
 
     fn installed(program: &str) -> bool {
