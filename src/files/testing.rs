@@ -32,6 +32,10 @@ pub struct Faults {
     pub hide_mode: bool,
     /// Set as soon as a writer has finished.
     pub cancel_on_finish: Option<Arc<AtomicBool>>,
+    /// Called before a reader is opened and before `rename_new`, for what other
+    /// programs do at that moment. Must not use this filesystem.
+    pub before_reader: Option<Box<dyn FnMut() + Send>>,
+    pub before_rename: Option<Box<dyn FnMut() + Send>>,
     /// Set by a fault, or by a test to lose the connection right away.
     pub disconnected: bool,
     /// How many calls were made after that.
@@ -192,9 +196,14 @@ impl Fs for FaultyFs {
     }
 
     fn rename_new(&mut self, from: &FsPath, to: &FsPath) -> Result<(), FsError> {
-        if self.enter()?.fail_rename {
+        let mut faults = self.enter()?;
+        if let Some(hook) = &mut faults.before_rename {
+            hook();
+        }
+        if faults.fail_rename {
             return Err(FsError::Other("rename failed".into()));
         }
+        drop(faults);
         self.inner.rename_new(from, to)
     }
 
@@ -226,7 +235,12 @@ impl Fs for FaultyFs {
     }
 
     fn reader<'a>(&'a mut self, p: &FsPath) -> Result<Box<dyn io::Read + 'a>, FsError> {
-        let left = self.enter()?.fail_read_after.clone();
+        let mut faults = self.enter()?;
+        if let Some(hook) = &mut faults.before_reader {
+            hook();
+        }
+        let left = faults.fail_read_after.clone();
+        drop(faults);
         let faults = self.faults.clone();
         let limit = Limit { left, faults };
         Ok(Box::new(FaultyReader(self.inner.reader(p)?, limit)))

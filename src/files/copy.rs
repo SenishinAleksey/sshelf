@@ -930,6 +930,56 @@ mod tests {
     }
 
     #[test]
+    fn target_changes_right_before_writing_in_place() {
+        for vanishes in [false, true] {
+            let mut s = setup_old();
+            let how = How::InPlace(seen(&s));
+            let to = s.to.clone();
+            let mut first = true;
+            // After the first look at the target.
+            s.src.faults().before_reader = Some(Box::new(move || {
+                match (std::mem::replace(&mut first, false), vanishes) {
+                    (true, true) => LocalFs.remove(&to).unwrap(),
+                    (true, false) => rewrite(&to, b"changed", 7),
+                    (false, _) => {}
+                }
+            }));
+            let outcome = s.copy(how);
+            if vanishes {
+                assert_eq!(outcome, DONE);
+                s.assert_copied();
+                continue;
+            }
+            assert!(matches!(outcome, Ok(Outcome::Exists { target, .. }) if target.size == 7));
+            assert_eq!(get(&s.to), b"changed");
+            assert_eq!(s.names(), [b"target".to_vec()]);
+        }
+    }
+
+    #[test]
+    fn newcomer_after_the_seen_version_vanished() {
+        for at_the_last_moment in [false, true] {
+            let mut s = setup_old();
+            let how = How::Replace(seen(&s));
+            let to = s.to.clone();
+            if at_the_last_moment {
+                let to = to.clone();
+                let appear = move || rewrite(&to, b"newcomer", 7);
+                s.dst.faults().before_rename = Some(Box::new(appear));
+            }
+            let outcome = s.copy_with(how, &AtomicBool::new(false), |_| {
+                let _ = LocalFs.remove(&to);
+                if !at_the_last_moment {
+                    rewrite(&to, b"newcomer", 7);
+                }
+            });
+            assert!(matches!(outcome, Ok(Outcome::Exists { target, .. }) if target.size == 8));
+            assert_eq!(get(&s.to), b"newcomer");
+            assert_eq!(s.names(), [b"target".to_vec()]);
+        }
+    }
+
+    #[test]
     fn version_seen_through_a_link() {
         for how in HOWS {
             let mut s = setup_old();

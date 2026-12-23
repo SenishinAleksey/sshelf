@@ -222,15 +222,16 @@ impl Slot {
         }
     }
 
-    /// `all`: the user has not seen what it is about.
-    fn apply(&mut self, a: &Answer, all: bool) {
-        // What the user agrees to lose. A question about writing in place follows
-        // an answer that was about a version.
-        let seen = match (&self.item.state, &self.how) {
-            (State::Asking(Question::Exists { .. }), _) if all => None,
-            (State::Asking(Question::Exists { target, .. }), _) => Some(target.clone()),
-            (_, How::Replace(seen) | How::InPlace(seen)) => seen.clone(),
-            (_, How::Ask) => None,
+    /// Answers `q`. `all`: with an answer for all, so the user may not have seen `q`.
+    fn apply(&mut self, a: &Answer, q: &Question, all: bool) {
+        // The version that the user agrees to lose. Only a question about writing in
+        // place leaves an earlier agreement valid: `Exists` means that it is not, and
+        // keeping it would bring the same outcome again and again.
+        let seen = match (q, &self.how) {
+            (Question::Exists { .. }, _) if all => None,
+            (Question::Exists { target, .. }, _) => Some(target.clone()),
+            (Question::InPlace(_), How::Replace(seen) | How::InPlace(seen)) => seen.clone(),
+            (Question::InPlace(_), How::Ask) => None,
         };
         self.item.state = State::Waiting;
         self.typed = false;
@@ -245,6 +246,13 @@ impl Slot {
                 self.typed = true;
                 self.rename(folder_of(&self.item.to).join(name));
             }
+        }
+    }
+
+    /// Answers the open question.
+    fn answer(&mut self, a: &Answer, all: bool) {
+        if let State::Asking(q) = self.item.state.clone() {
+            self.apply(a, &q, all);
         }
     }
 
@@ -632,7 +640,7 @@ impl Items {
         let ask_again = slot.typed && class != Class::InPlace;
         let known = self.answers.get(&(slot.item.batch, class));
         match known.filter(|_| !ask_again).cloned() {
-            Some(a) => self.update(id, |s| s.apply(&a, true)),
+            Some(a) => self.update(id, |s| s.apply(&a, &q, true)),
             None => self.update(id, |s| {
                 s.item.done = 0;
                 s.item.state = State::Asking(q);
@@ -736,7 +744,7 @@ impl Items {
         }
         // One name cannot be for all.
         if !all || matches!(a, Answer::Rename(_)) {
-            return self.update(id, |s| s.apply(a, false));
+            return self.update(id, |s| s.answer(a, false));
         }
         self.answers.insert((batch, class), a.clone());
         let same = |id: &u64| {
@@ -752,7 +760,7 @@ impl Items {
             .filter(same)
             .collect::<Vec<_>>()
         {
-            self.update(id, |s| s.apply(a, true));
+            self.update(id, |s| s.answer(a, true));
         }
     }
 
@@ -2359,6 +2367,90 @@ mod tests {
         settle(&q);
         assert!(asks(&item(&q, "f")));
         assert_eq!(get(&s.target("f")), b"newer");
+    }
+
+    #[test]
+    fn answer_for_all_ends_with_a_changed_target() {
+        let s = setup();
+        let sources = s.sources(&["1", "2", "hold"]);
+        put(&s.target("1"), b"old");
+        put(&s.target("2"), b"old");
+        let gate = Arc::new(Gate::default());
+        let _opens = Opens(gate.clone());
+        let (q, _) = stuck_queue(&gate, true, LIMIT * 10);
+        s.download(&q, sources);
+        eventually("the last file is read", || gate.arrived());
+        // Both wait until the last file is copied.
+        answer(&q, "1", Answer::Replace, false);
+        answer(&q, "2", Answer::Replace, true);
+        put(&s.target("1"), b"changed since");
+        gate.open();
+        settle(&q);
+        for name in ["1", "2", "hold"] {
+            assert_eq!(item(&q, name).state, DONE);
+            assert_eq!(get(&s.target(name)), name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn answers_carry_the_version_in_question() {
+        let s = setup();
+        let sources = s.sources(&["1"]);
+        let version = |size| Meta {
+            size,
+            ..LocalFs.stat(&sources[0].0).unwrap()
+        };
+        let exists = |size| {
+            Ended::Asks(Question::Exists {
+                source: version(1),
+                target: version(size),
+            })
+        };
+        let in_place = || Ended::Asks(Question::InPlace(InPlaceWhy::FolderNotWritable));
+        for replace_all in [false, true] {
+            let shared = Shared::new(LIMIT);
+            let (dir, dest) = (Direction::Upload, s.b.clone());
+            shared.lock().add("h", dir, sources.clone(), dest);
+            let id = shared.lock().page(0, 1).0[0].id;
+            // Expects the file to be copied like this, which then ends like that.
+            let step = |how: How, ended: Ended| {
+                let job = shared.lock().next().unwrap();
+                assert_eq!((job.stage, job.how), (Stage::Copy, how));
+                assert!(shared.attach(job.attempt, None));
+                assert!(shared.finish(job.attempt, Ok(ended)));
+            };
+            let job = shared.lock().next().unwrap();
+            assert!(shared.attach(job.attempt, None));
+            assert!(shared.finish(job.attempt, Ok(Ended::Measured(1))));
+
+            step(How::Ask, exists(10));
+            shared.lock().answer(id, &Answer::Replace, false);
+            step(How::Replace(Some(version(10))), in_place());
+            shared.lock().answer(id, &Answer::InPlace, true);
+            if replace_all {
+                // As an answer about another file of the batch would.
+                let mut st = shared.lock();
+                let batch = st.page(0, 1).0[0].batch;
+                st.answers.insert((batch, Class::File), Answer::Replace);
+            }
+            step(How::InPlace(Some(version(10))), exists(20));
+            if !replace_all {
+                // The answer about writing in place does not answer this.
+                assert!(asks(&shared.lock().page(0, 1).0[0]));
+                shared.lock().answer(id, &Answer::Replace, false);
+            }
+            // With no version left to differ from, the copying can only end.
+            let now = (!replace_all).then(|| version(20));
+            step(How::Replace(now.clone()), in_place());
+            let to = s.target("1");
+            let copied = Ended::Copied {
+                to,
+                bytes: 1,
+                warning: None,
+            };
+            step(How::InPlace(now), copied);
+            assert_eq!(shared.lock().page(0, 1).0[0].state, DONE);
+        }
     }
 
     #[test]
