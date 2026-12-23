@@ -2,6 +2,9 @@
 // Nothing here is reachable from `App` yet.
 #![allow(dead_code)]
 
+pub mod copy;
 pub mod fs;
 pub mod local;
 pub mod path;
+#[cfg(test)]
+pub mod testing;
