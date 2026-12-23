@@ -1755,7 +1755,7 @@ fn own_keys(h: &HostEntry) -> Vec<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::files::manager::{Remote, Side};
+    use crate::files::manager::{Dialog, Remote, Side};
     use std::sync::mpsc::RecvTimeoutError;
 
     /// An app with two hosts, and an ssh that is a shell script.
@@ -1999,5 +1999,28 @@ mod tests {
         let mut b = bench("Connection refused");
         b.press(KeyCode::Char('X'));
         assert!(matches!(b.app.mode, Mode::Transfer(_)));
+    }
+
+    #[test]
+    fn ctrl_c_closes_a_manager_that_deletes() {
+        let mut b = bench_with("exec sleep 60");
+        b.press(KeyCode::Char('x'));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared = cancel.clone();
+        b.manager().dialog = Dialog::Deleting {
+            done: 0,
+            total: 1,
+            cancel: shared,
+            request: 1,
+        };
+        for code in [KeyCode::Char('q'), KeyCode::Char('c')] {
+            b.press(code);
+            assert!(matches!(b.app.mode, Mode::Files(_)));
+        }
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        b.app.on_key(ctrl_c);
+        assert!(matches!(b.app.mode, Mode::Normal));
+        // The manager is dropped, which stops the thread.
+        assert_eq!(std::sync::Arc::strong_count(&cancel), 1);
     }
 }

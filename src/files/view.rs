@@ -1,9 +1,10 @@
 //! Draws the file manager.
 
-use super::fs::{Entry, Kind};
-use super::manager::{Dialog, Feed, Manager, Remote, Side};
+use super::fs::{Entry, FsError, Kind};
+use super::manager::{Chosen, Dialog, Feed, Manager, NameInput, Remote, Side, chosen_name, safe};
 use super::pane::{Pane, Problem, RowRef, SortBy, is_folder};
-use super::path::display_name;
+use super::path::{FsPath, display_name};
+use super::worker::MAX_ERRORS;
 use crate::i18n::{Noun, count};
 use crate::input::TextArea;
 use crate::theme::Theme;
@@ -15,6 +16,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Below this width dates are not shown.
@@ -27,6 +29,11 @@ const SIZE_WIDTH: u16 = 6;
 const DATE_WIDTH: u16 = 17;
 /// With less of a path than this, it is better left out.
 const SHORTEST_PATH: usize = 6;
+/// The width of a dialog, and of the text in it.
+const DIALOG: u16 = 64;
+const DIALOG_TEXT: usize = DIALOG as usize - 2;
+/// How many names or errors a dialog lists.
+const MOST_ROWS: usize = 10;
 /// A listing that takes longer is said to be loading.
 const SLOW: Duration = Duration::from_millis(300);
 
@@ -51,15 +58,83 @@ pub fn draw_manager(f: &mut Frame, m: &mut Manager, t: &Theme) {
             draw_pane(f, m, side, area.width >= WITH_DATES, t);
         }
     }
-    f.render_widget(Paragraph::new(hint_line(m, t)), bottom);
+    let line = match &m.notice {
+        Some(text) => {
+            let text = clip(text, usize::from(bottom.width).saturating_sub(1));
+            Line::styled(format!(" {text}"), Style::new().fg(t.warn))
+        }
+        None => hint_line(m, t),
+    };
+    f.render_widget(Paragraph::new(line), bottom);
     match &m.dialog {
-        Dialog::Goto(input) => draw_goto(f, input, t),
-        Dialog::Help => draw_help(f, t),
         Dialog::None | Dialog::Filter => {}
+        Dialog::Goto(input) => {
+            let hint = Line::styled(tr!(fm_goto_hint), t.dim());
+            draw_input(f, tr!(fm_goto), None, input, hint, t);
+        }
+        Dialog::Help => draw_help(f, t),
+        Dialog::Mkdir(edit) => {
+            let parent = tail(&shown_path(m.active, &edit.parent), DIALOG_TEXT);
+            draw_name(f, tr!(fm_mkdir), parent, edit, t);
+        }
+        Dialog::Rename { from, edit } => {
+            let old = clip(&display_name(from), DIALOG_TEXT);
+            draw_name(f, tr!(fm_rename), old, edit, t);
+        }
+        Dialog::Counting { .. } => {
+            let top = vec![Line::styled(tr!(fm_counting), t.dim())];
+            let bottom = vec![hints(t, &[("Esc", tr!(h_cancel))])];
+            draw_box(f, tr!(fm_delete), top, Rows::none(), bottom, t);
+        }
+        Dialog::ConfirmDelete { chosen, count } => draw_question(f, m, chosen, *count, t),
+        Dialog::Deleting {
+            done,
+            total,
+            cancel,
+            ..
+        } => {
+            let top = vec![Line::raw(tr!(fm_deleting, done, total))];
+            let bottom = match cancel.load(Ordering::Relaxed) {
+                true => Line::styled(tr!(fm_stopping), t.dim()),
+                false => hints(t, &[("Esc", tr!(h_stop))]),
+            };
+            draw_box(f, tr!(fm_delete), top, Rows::none(), vec![bottom], t);
+        }
+        Dialog::DeleteReport {
+            done,
+            total,
+            cancelled,
+            errors,
+        } => {
+            let mut top = vec![Line::raw(tr!(fm_deleting, done, total))];
+            if *cancelled {
+                top.extend(wrapped(tr!(fm_stopped), text_width(f), Style::new()));
+            }
+            let width = text_width(f);
+            let mut errors: Vec<_> = errors.iter().collect();
+            // The loss of the connection comes last, and matters most.
+            if let Some((_, FsError::Disconnected(_))) = errors.last() {
+                errors.rotate_right(1);
+            }
+            let row = |i: usize| {
+                let (path, e) = errors[i];
+                Line::styled(one_error(path, e, width), Style::new().fg(t.err))
+            };
+            let rows = Rows {
+                len: errors.len(),
+                and_more: errors.len() >= MAX_ERRORS,
+                row: &row,
+            };
+            let bottom = vec![hints(t, &[("Esc", tr!(h_close))])];
+            draw_box(f, tr!(fm_report_title), top, rows, bottom, t);
+        }
     }
 }
 
 fn hint_line(m: &Manager, t: &Theme) -> Line<'static> {
+    if m.is_busy() {
+        return Line::default();
+    }
     if matches!(m.dialog, Dialog::Filter) {
         return hints(
             t,
@@ -91,6 +166,9 @@ fn hint_line(m: &Manager, t: &Theme) -> Line<'static> {
             // These two must not be cut off on a narrow screen.
             ("?", tr!(h_help)),
             ("Esc", tr!(h_close)),
+            ("r", tr!(h_rename)),
+            ("n", tr!(h_new_folder)),
+            ("d", tr!(h_del)),
             ("g", tr!(h_path)),
             ("R", tr!(h_refresh)),
             (".", tr!(h_hidden)),
@@ -117,10 +195,7 @@ fn draw_pane(f: &mut Frame, m: &mut Manager, side: Side, dates: bool, t: &Theme)
         Side::Remote => format!(" {} ", display_name(m.host.as_bytes())),
     };
     let name = clip(&name, room);
-    let path = match side {
-        Side::Local if !pane.path.0.is_empty() => util::tilde(Path::new(&pane.path.display())),
-        _ => pane.path.display(),
-    };
+    let path = shown_path(side, &pane.path);
     let path = tail(&path, room.saturating_sub(util::width(&name) + 1));
     let mut title = vec![Span::styled(name, t.title())];
     if !path.is_empty() {
@@ -158,6 +233,13 @@ fn draw_pane(f: &mut Frame, m: &mut Manager, side: Side, dates: bool, t: &Theme)
     let (pane, feed) = m.side_mut(side);
     feed.rows = rows;
     draw_rows(f, pane, rows, active, dates, t);
+}
+
+fn shown_path(side: Side, path: &FsPath) -> String {
+    match side {
+        Side::Local if !path.0.is_empty() => util::tilde(Path::new(&path.display())),
+        _ => path.display(),
+    }
 }
 
 /// What stands in place of the entries while there is no connection.
@@ -298,13 +380,39 @@ fn shown_name(e: &Entry, width: u16) -> String {
     clip(&name, width as usize)
 }
 
-fn draw_goto(f: &mut Frame, input: &TextArea, t: &Theme) {
-    let area = centered(f.area(), 64, 5);
+fn draw_name(f: &mut Frame, title: &str, above: String, edit: &NameInput, t: &Theme) {
+    let hint = match (&edit.error, edit.request) {
+        (Some(e), _) => {
+            let text = clip(e, text_width(f));
+            Line::styled(text, Style::new().fg(t.err))
+        }
+        (None, Some(_)) => Line::styled(tr!(fm_working), t.dim()),
+        (None, None) => hints(t, &[("Enter", tr!(h_save)), ("Esc", tr!(h_cancel))]),
+    };
+    draw_input(f, title, Some(above), &edit.input, hint, t);
+}
+
+/// `above` is what the text is about.
+fn draw_input(
+    f: &mut Frame,
+    title: &str,
+    above: Option<String>,
+    input: &TextArea,
+    hint: Line,
+    t: &Theme,
+) {
+    let area = centered(f.area(), DIALOG, 5 + u16::from(above.is_some()));
     f.render_widget(Clear, area);
-    let block = modal_block(t, tr!(fm_goto));
-    let inner = block.inner(area);
+    let block = modal_block(t, title);
+    let mut inner = block.inner(area);
     f.render_widget(block, area);
-    let [line, _, hint] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    if let Some(above) = above {
+        let [first, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        f.render_widget(Span::styled(above, t.dim()), first);
+        inner = rest;
+    }
+    let [line, _, below] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
     let [prompt, text] =
         Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(line);
     f.render_widget(Span::styled("› ", t.accent()), prompt);
@@ -318,7 +426,105 @@ fn draw_goto(f: &mut Frame, input: &TextArea, t: &Theme) {
     if !text.is_empty() {
         f.set_cursor_position((text.x + cursor - hidden, text.y));
     }
-    f.render_widget(Span::styled(tr!(fm_goto_hint), t.dim()), hint);
+    f.render_widget(hint, below);
+}
+
+/// The lines in the middle of a dialog, of which only those that fit are made.
+struct Rows<'a> {
+    len: usize,
+    /// There were more than `len`.
+    and_more: bool,
+    row: &'a dyn Fn(usize) -> Line<'static>,
+}
+
+impl Rows<'_> {
+    fn none() -> Rows<'static> {
+        Rows {
+            len: 0,
+            and_more: false,
+            row: &|_| Line::default(),
+        }
+    }
+
+    /// In at most `room` lines; the last one tells how many are left out.
+    fn lines(&self, room: usize) -> Vec<Line<'static>> {
+        if self.len <= room && !self.and_more {
+            return (0..self.len).map(self.row).collect();
+        }
+        let shown = room.saturating_sub(1).min(self.len);
+        let plus = if self.and_more { "+" } else { "" };
+        let left = format!("{}{plus}", self.len - shown);
+        let mut lines: Vec<_> = (0..shown).map(self.row).collect();
+        lines.extend((room > 0).then(|| Line::raw(tr!(fm_more, left))));
+        lines
+    }
+}
+
+/// How wide the text of a dialog can be on this screen.
+fn text_width(f: &Frame) -> usize {
+    usize::from(f.area().width.saturating_sub(4)).min(DIALOG_TEXT)
+}
+
+fn wrapped(text: &str, width: usize, style: Style) -> impl Iterator<Item = Line<'static>> {
+    let lines = wrap(text, width).into_iter();
+    lines.map(move |line| Line::styled(line, style))
+}
+
+fn draw_question(f: &mut Frame, m: &Manager, chosen: &Chosen, count: u64, t: &Theme) {
+    let width = text_width(f);
+    let style = Style::new().add_modifier(Modifier::BOLD);
+    let mut top: Vec<Line> = wrapped(&m.question(chosen, count), width, style).collect();
+    let folder = chosen.paths.first().and_then(|(path, _)| path.parent());
+    if let Some(folder) = folder {
+        let folder = tail(&shown_path(m.active, &folder), width);
+        top.push(Line::styled(folder, t.dim()));
+    }
+    let row = |i: usize| Line::raw(clip(&format!("  {}", chosen_name(&chosen.paths[i])), width));
+    let rows = Rows {
+        // The question names a single one.
+        len: Some(chosen.paths.len()).filter(|n| *n > 1).unwrap_or(0),
+        and_more: false,
+        row: &row,
+    };
+    let mut bottom = Vec::new();
+    if chosen.hidden > 0 {
+        let text = tr!(fm_marks_kept, chosen.hidden);
+        bottom.extend(wrapped(&text, width, Style::new().fg(t.warn)));
+    }
+    bottom.push(Line::from(vec![
+        Span::styled(" y", t.key()),
+        Span::raw(tr!(yes)),
+        Span::styled("n", t.key()),
+        Span::raw(tr!(no)),
+    ]));
+    draw_box(f, tr!(fm_delete), top, rows, bottom, t);
+}
+
+/// "path: reason", with the end of the path if it is too long.
+fn one_error(path: &FsPath, e: &FsError, width: usize) -> String {
+    let reason = safe(&e.to_string());
+    let left = width.saturating_sub(util::width(&reason) + 2);
+    match left >= SHORTEST_PATH {
+        true => format!("{}: {reason}", tail(&path.display(), left)),
+        false => clip(&reason, width),
+    }
+}
+
+/// On a low screen first the rows give way, then the end of `top`.
+fn draw_box(f: &mut Frame, title: &str, top: Vec<Line>, rows: Rows, bottom: Vec<Line>, t: &Theme) {
+    let fixed = top.len() + bottom.len() + 1;
+    let room = usize::from(f.area().height.saturating_sub(4)).saturating_sub(fixed);
+    let rows = rows.lines(room.min(MOST_ROWS));
+    let area = centered(f.area(), DIALOG, (fixed + rows.len() + 2) as u16);
+    f.render_widget(Clear, area);
+    let block = modal_block(t, title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let low = (bottom.len() as u16).min(inner.height);
+    let [above, below] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(low)]).areas(inner);
+    f.render_widget(Paragraph::new([top, rows].concat()), above);
+    f.render_widget(Paragraph::new(bottom), below);
 }
 
 fn draw_help(f: &mut Frame, t: &Theme) {
@@ -334,6 +540,9 @@ fn draw_help(f: &mut Frame, t: &Theme) {
         (".", tr!(hf_hidden)),
         ("s / S", tr!(hk_sort)),
         ("g", tr!(hf_goto)),
+        ("n", tr!(hf_mkdir)),
+        ("r", tr!(hf_rename)),
+        ("d Delete", tr!(hf_delete)),
         ("R", tr!(hf_refresh)),
         (tr!(hk_mouse_key), tr!(hf_mouse)),
         ("Esc", tr!(hf_esc)),
@@ -360,6 +569,34 @@ fn clip(s: &str, w: usize) -> String {
         true => s.to_string(),
         false => util::fit(s, w).trim_end().to_string(),
     }
+}
+
+/// Lines of at most `w` cells, broken at spaces where there are any. Nothing is left
+/// out but spaces at the break.
+fn wrap(s: &str, w: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for word in s.split_inclusive(' ') {
+        if used > 0 && used + util::width(word.trim_end()) > w {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        for c in word.chars() {
+            let cells = util::width(c.encode_utf8(&mut [0; 4]));
+            if used > 0 && used + cells > w {
+                if c == ' ' {
+                    continue;
+                }
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(c);
+            used += cells;
+        }
+    }
+    lines.push(line);
+    lines
 }
 
 /// The end of a path that is too long says more than its beginning.
@@ -743,5 +980,198 @@ mod tests {
         assert_eq!(tail("/usr/share/doc", 6), "…e/doc");
         assert_eq!(tail("/フォルダ", 5), "…ルダ");
         assert_eq!(tail("abc", 0), "");
+    }
+
+    fn chosen(names: &[&str], hidden: usize) -> Chosen {
+        let path = |n: &&str| {
+            let name = n.trim_end_matches('/').as_bytes();
+            (FsPath(b"/var/www".into()).join(name), n.ends_with('/'))
+        };
+        Chosen {
+            paths: names.iter().map(path).collect(),
+            hidden,
+        }
+    }
+
+    fn asking(names: &[&str], hidden: usize) -> Manager {
+        let mut m = manager();
+        m.active = Side::Remote;
+        m.dialog = Dialog::ConfirmDelete {
+            chosen: chosen(names, hidden),
+            count: 214,
+        };
+        m
+    }
+
+    #[test]
+    fn question_shows_what_is_deleted() {
+        let screen = draw(&mut asking(&["old/"], 0), 100, 24).join("\n");
+        let text = "Permanently delete old/ (214 items) on web-1?";
+        assert!(screen.contains(text), "{screen}");
+        assert!(!screen.contains("NOT"));
+
+        let screen = draw(&mut asking(&["a", "b/", "c"], 2), 100, 24).join("\n");
+        for text in ["3 selected (214 items) on web-1?", "  a ", "  b/ ", "  c "] {
+            assert!(screen.contains(text), "{text} in\n{screen}");
+        }
+        assert!(screen.contains("will NOT be deleted: 2"), "{screen}");
+        assert!(!screen.contains("more"));
+    }
+
+    #[test]
+    fn question_fits_a_low_screen() {
+        let names: Vec<String> = (0..50).map(|i| format!("n{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(|n| &**n).collect();
+        for (h, listed) in [(24, 9), (13, 3), (10, 0)] {
+            let screen = draw(&mut asking(&names, 2), 80, h).join("\n");
+            for text in ["50 selected", "NOT be deleted: 2", "y yes", "n no"] {
+                assert!(screen.contains(text), "{h}: {text} in\n{screen}");
+            }
+            let found = names.iter().filter(|n| screen.contains(**n)).count();
+            assert_eq!(found, listed, "{h}:\n{screen}");
+            if listed > 0 {
+                assert!(screen.contains(&format!("and {} more", 50 - listed)));
+            }
+        }
+    }
+
+    /// Otherwise the user would not know what they agree to.
+    #[test]
+    fn a_long_name_is_asked_about_in_full() {
+        let name = "0123456789".repeat(20) + "日本語" + &" x".repeat(20) + "/";
+        for w in [100, 50, 40] {
+            let screen = draw(&mut asking(&[&name], 0), w, 24);
+            let left = usize::from((w - DIALOG.min(w - 2)) / 2) + 1;
+            let inside = |l: &String| l.chars().skip(left).take_while(|c| *c != '│').collect();
+            let text: Vec<String> = screen.iter().map(inside).collect();
+            let bare = |s: &str| s.replace(' ', "");
+            let question = format!("{name} (214 items) on web-1?");
+            let text = bare(&text.concat());
+            assert!(text.contains(&bare(&question)), "{w}: {screen:#?}");
+        }
+        for w in 1..30 {
+            let lines = wrap(&name, w.max(2));
+            assert!(lines.iter().all(|l| util::width(l) <= w.max(2)));
+            assert_eq!(lines.concat().replace(' ', ""), name.replace(' ', ""));
+        }
+    }
+
+    #[test]
+    fn report_shows_the_loss_first() {
+        let error = |i: usize| (FsPath(format!("/var/www/f{i}").into()), FsError::Denied);
+        let mut errors: Vec<_> = (0..MAX_ERRORS - 1).map(error).collect();
+        let lost = FsError::Disconnected("broken\npipe\x1b".into());
+        errors.push((FsPath(b"/var/www/last".into()), lost));
+        let mut m = manager();
+        m.active = Side::Remote;
+        m.dialog = Dialog::DeleteReport {
+            done: 5,
+            total: 200,
+            cancelled: false,
+            errors,
+        };
+        m.fail("broken pipe");
+        let screen = draw(&mut m, 100, 24).join("\n");
+        for text in [
+            "Deleted: 5 of 200",
+            "/var/www/last: disconnected: broken pipe\u{fffd}",
+            "/var/www/f0: permission denied",
+            "and 91+ more",
+        ] {
+            assert!(screen.contains(text), "{text} in\n{screen}");
+        }
+        // Then what to do about it.
+        press(&mut m, KeyCode::Esc);
+        assert!(
+            draw(&mut m, 100, 24)
+                .concat()
+                .contains("Press R to try again")
+        );
+    }
+
+    fn naming(text: &str, error: Option<&str>) -> NameInput {
+        NameInput {
+            parent: FsPath(b"/var/www".into()),
+            input: TextArea::new(text),
+            error: error.map(str::to_string),
+            request: None,
+        }
+    }
+
+    #[test]
+    fn name_dialogs() {
+        let mut m = manager();
+        m.active = Side::Remote;
+        m.dialog = Dialog::Rename {
+            from: b"caf\xe9".to_vec(),
+            edit: naming("", None),
+        };
+        let screen = draw(&mut m, 100, 24).join("\n");
+        assert!(screen.contains("Rename") && screen.contains("caf\u{fffd}"));
+        m.dialog = Dialog::Mkdir(naming("a\x1bb", Some("b already exists")));
+        let screen = draw(&mut m, 100, 24).join("\n");
+        for text in ["New folder", "a\u{fffd}b", "b already exists"] {
+            assert!(screen.contains(text), "{text} in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn dialogs_on_tiny_screens() {
+        let delete = |request| Dialog::Deleting {
+            done: 1,
+            total: 2,
+            cancel: Default::default(),
+            request,
+        };
+        for i in 0..6 {
+            for (w, h) in [(1, 1), (3, 2), (10, 4), (12, 7), (50, 3), (200, 5)] {
+                let mut m = asking(&["a/", "日本語"], 3);
+                m.notice = Some("日本語".into());
+                match i {
+                    0 => {}
+                    1 => m.dialog = Dialog::Mkdir(naming("日本", None)),
+                    2 => m.dialog = delete(1),
+                    3 => {
+                        m.dialog = Dialog::Counting {
+                            chosen: chosen(&["a"], 0),
+                            cancel: Default::default(),
+                            request: 1,
+                        }
+                    }
+                    4 => {
+                        let from = b"a".to_vec();
+                        let edit = naming("日本", Some("日本"));
+                        m.dialog = Dialog::Rename { from, edit };
+                    }
+                    _ => {
+                        m.dialog = Dialog::DeleteReport {
+                            done: 1,
+                            total: 3,
+                            cancelled: true,
+                            errors: vec![(FsPath(b"/a".into()), FsError::Denied)],
+                        }
+                    }
+                }
+                draw(&mut m, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn notice_takes_the_place_of_the_hints() {
+        let mut m = manager();
+        let hints = draw(&mut m, 120, 20)[19].clone();
+        for text in ["r rename", "n new folder", "d del"] {
+            assert!(hints.contains(text), "{hints}");
+        }
+        m.notice = Some("Deleted: 2 items".into());
+        assert_eq!(draw(&mut m, 120, 20)[19].trim(), "Deleted: 2 items");
+        press(&mut m, KeyCode::Down);
+        assert_eq!(draw(&mut m, 120, 20)[19], hints);
+        press(&mut m, KeyCode::Char('?'));
+        let help = draw(&mut m, 80, 24).join("\n");
+        for text in ["create a folder", "rename what", "d Delete", "q  "] {
+            assert!(help.contains(text), "{text} in\n{help}");
+        }
     }
 }

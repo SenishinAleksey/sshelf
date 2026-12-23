@@ -1,18 +1,22 @@
 //! The screen of the file manager: what it shows and what the keys do. The panes'
 //! own threads do all the work with files; their replies come back through `App`.
 
-use super::fs::FsError;
+use super::fs::{FsError, Kind};
 use super::local::LocalFs;
 use super::pane::{Pane, Problem, RowRef, SortBy, is_folder};
-use super::path::{FsPath, display_name};
+use super::path::{FsPath, display_name, valid_local_name, valid_name};
 use super::queue::Connection;
 use super::worker::{Cmd, Reply, Worker};
+use crate::i18n::{Noun, count as counted};
 use crate::input::TextArea;
 use crate::sftp::session::ConnectError;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -54,6 +58,74 @@ pub enum Dialog {
     Filter,
     Goto(TextArea),
     Help,
+    /// These and the ones below are about the active pane, which stays the same while
+    /// a dialog is open.
+    Mkdir(NameInput),
+    Rename {
+        from: Vec<u8>,
+        edit: NameInput,
+    },
+    Counting {
+        chosen: Chosen,
+        cancel: Arc<AtomicBool>,
+        request: u64,
+    },
+    ConfirmDelete {
+        chosen: Chosen,
+        /// Of everything that would be deleted.
+        count: u64,
+    },
+    Deleting {
+        done: u64,
+        total: u64,
+        cancel: Arc<AtomicBool>,
+        request: u64,
+    },
+    /// Of a deletion that did not go through to the end.
+    DeleteReport {
+        done: u64,
+        total: u64,
+        cancelled: bool,
+        /// As in `Reply::Deleted`.
+        errors: Vec<(FsPath, FsError)>,
+    },
+}
+
+impl Dialog {
+    /// The request whose answer it is waiting for.
+    fn request(&self) -> Option<u64> {
+        match self {
+            Dialog::Mkdir(edit) | Dialog::Rename { edit, .. } => edit.request,
+            Dialog::Counting { request, .. } | Dialog::Deleting { request, .. } => Some(*request),
+            _ => None,
+        }
+    }
+}
+
+/// Typing a new name.
+pub struct NameInput {
+    /// The folder it is in: the pane may show another one by the time it is ready.
+    pub parent: FsPath,
+    pub input: TextArea,
+    /// Safe to draw.
+    pub error: Option<String>,
+    /// Set while the thread is at it.
+    pub request: Option<u64>,
+}
+
+/// What `d` was pressed for. Made once, so that what is counted, what the question
+/// names and what is deleted are the same.
+pub struct Chosen {
+    /// As `Cmd::Delete` takes them. Never empty.
+    pub paths: Vec<(FsPath, bool)>,
+    /// How many more were marked but out of sight.
+    pub hidden: usize,
+}
+
+/// The name for the user; a folder has a slash at the end, a link to one does not.
+pub fn chosen_name((path, is_folder): &(FsPath, bool)) -> String {
+    let slash = if *is_folder { "/" } else { "" };
+    display_name(path.file_name()) + slash
 }
 
 /// What a key asks `App` to do.
@@ -80,10 +152,14 @@ pub struct Manager {
     pub remote: Pane,
     pub link: Remote,
     pub dialog: Dialog,
+    /// Something to tell until the next key. Safe to draw.
+    pub notice: Option<String>,
     pub local_feed: Feed,
     pub remote_feed: Feed,
     out: Sender<FilesMsg>,
     last_click: Option<(Instant, Side, usize)>,
+    /// The number of the last request, see `Feed`.
+    last_request: u64,
 }
 
 /// The link of a pane to its thread, and where the pane was last drawn.
@@ -102,6 +178,13 @@ pub struct Feed {
     asked: Option<(Option<FsPath>, Instant)>,
     /// The folder to begin with, until one is open.
     start: Option<FsPath>,
+    /// What the thread has been asked for besides lists. Each request is answered
+    /// once, in this order.
+    requests: VecDeque<u64>,
+    /// A name that has just been given, until the listing that has it.
+    made: Option<Vec<u8>>,
+    /// The folder has been changed since it was listed.
+    outdated: bool,
 }
 
 impl Feed {
@@ -162,10 +245,12 @@ impl Manager {
             remote: Pane::default(),
             link: Remote::Connecting,
             dialog: Dialog::None,
+            notice: None,
             local_feed: Feed::new(start.0),
             remote_feed: Feed::new(start.1),
             out,
             last_click: None,
+            last_request: 0,
         }
     }
 
@@ -206,6 +291,7 @@ impl Manager {
         let worker = Worker::spawn(open, None, move |reply| reporter.send(msg(reply)));
         let (pane, feed) = self.side_mut(side);
         feed.worker = Some(worker);
+        feed.requests.clear();
         let shown = Some(pane.path.clone()).filter(|p| !p.0.is_empty());
         let path = shown.or(feed.start.clone());
         self.list(side, path, None, true);
@@ -234,8 +320,33 @@ impl Manager {
         self.link = Remote::Failed(safe(why));
         self.remote_feed.worker = None;
         self.remote.loading = false;
-        if self.active == Side::Remote && matches!(self.dialog, Dialog::Filter | Dialog::Goto(_)) {
-            self.dialog = Dialog::None;
+        if self.active == Side::Remote {
+            if matches!(self.dialog, Dialog::Filter | Dialog::Goto(_)) {
+                self.dialog = Dialog::None;
+            }
+            self.end_dialog(why);
+        }
+    }
+
+    /// The thread of the active pane is gone. What waits for it must not wait for ever.
+    fn end_dialog(&mut self, why: &str) {
+        match &mut self.dialog {
+            // The typed text stays.
+            Dialog::Mkdir(edit) | Dialog::Rename { edit, .. } => {
+                edit.request = None;
+                edit.error = Some(safe(why));
+            }
+            Dialog::Counting { .. } | Dialog::ConfirmDelete { .. } => self.dialog = Dialog::None,
+            Dialog::Deleting { done, total, .. } => {
+                let lost = FsError::Disconnected(why.into());
+                self.dialog = Dialog::DeleteReport {
+                    done: *done,
+                    total: *total,
+                    cancelled: false,
+                    errors: vec![(self.side(self.active).0.path.clone(), lost)],
+                };
+            }
+            _ => {}
         }
     }
 
@@ -256,10 +367,18 @@ impl Manager {
         side == Side::Local || self.link == Remote::Ready
     }
 
-    /// Whether the pane has been waiting for a folder for too long.
+    /// Whether the pane has been waiting for a folder for too long, and may start anew.
     pub fn is_stuck(&self, side: Side) -> bool {
         let (pane, feed) = self.side(side);
-        pane.loading && feed.waited() >= PATIENCE
+        pane.loading && feed.waited() >= PATIENCE && !self.is_busy()
+    }
+
+    /// Whether something is being counted or deleted. The panes are left alone then.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.dialog,
+            Dialog::Counting { .. } | Dialog::Deleting { .. }
+        )
     }
 
     pub fn side(&self, side: Side) -> (&Pane, &Feed) {
@@ -288,6 +407,8 @@ impl Manager {
         let Some(worker) = &feed.worker else { return };
         feed.r#gen += 1;
         feed.asked = Some((path.clone(), Instant::now()));
+        feed.made = None;
+        feed.outdated = false;
         pane.loading = true;
         pane.error = None;
         worker.send(Cmd::List {
@@ -298,9 +419,44 @@ impl Manager {
         });
     }
 
+    /// If no folder could be shown so far, the one to begin with may be the reason.
+    fn forget_start(&mut self, side: Side) {
+        let (pane, feed) = self.side_mut(side);
+        if pane.path.0.is_empty() {
+            feed.start = None;
+        }
+    }
+
+    /// Lists again what has been changed, as soon as that is possible.
+    fn catch_up(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        for side in [Side::Local, Side::Remote] {
+            let (pane, feed) = self.side(side);
+            if feed.outdated && !pane.loading {
+                let path = pane.path.clone();
+                self.list(side, Some(path), None, true);
+            }
+        }
+    }
+
+    /// Something in `folder` was changed through this side. The other one may be the
+    /// same machine; if it is not, listing it once more does no harm.
+    fn changed_in(&mut self, side: Side, folder: &FsPath) {
+        for s in [Side::Local, Side::Remote] {
+            let (pane, feed) = self.side_mut(s);
+            feed.outdated |= !pane.path.0.is_empty() && (s == side || pane.path == *folder);
+        }
+    }
+
     fn refresh(&mut self, side: Side) {
+        if side == Side::Local && self.is_stuck(side) {
+            self.forget_start(side);
+            return self.open_local();
+        }
         let (pane, feed) = self.side(side);
-        if side == Side::Local && (feed.worker.is_none() || self.is_stuck(side)) {
+        if side == Side::Local && feed.worker.is_none() {
             return self.open_local();
         }
         // What is on its way will be fresh, and may be another folder.
@@ -335,10 +491,16 @@ impl Manager {
 
     /// `worker` is the number of the thread that replies.
     pub fn on_reply(&mut self, side: Side, worker: u64, reply: Reply) {
-        let (pane, feed) = self.side_mut(side);
+        let feed = self.side(side).1;
         if feed.worker.is_none() || worker != feed.number {
             return;
         }
+        self.take_reply(side, reply);
+        self.catch_up();
+    }
+
+    fn take_reply(&mut self, side: Side, reply: Reply) {
+        let (pane, feed) = self.side_mut(side);
         // Every listing is answered once.
         let current = |r#gen| pane.loading && r#gen == feed.r#gen;
         match reply {
@@ -352,7 +514,71 @@ impl Manager {
                 FsError::Disconnected(why) => self.lost(side, &why),
                 error => self.not_listed(side, &error),
             },
+            Reply::Listing { .. } | Reply::ListFailed { .. } => {}
             Reply::OpFailed(FsError::Disconnected(why)) => self.lost(side, &why),
+            Reply::Deleting { done: now } => {
+                if let Dialog::Deleting { done, .. } = &mut self.dialog {
+                    *done = now;
+                }
+            }
+            answer => match feed.requests.pop_front() {
+                Some(id) if self.dialog.request() == Some(id) => self.on_answer(side, answer),
+                // The user has not waited for it.
+                _ if matches!(answer, Reply::Changed { .. }) => {
+                    self.side_mut(side).1.outdated = true;
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// `answer` is what the dialog is waiting for.
+    fn on_answer(&mut self, side: Side, answer: Reply) {
+        match (std::mem::replace(&mut self.dialog, Dialog::None), answer) {
+            (Dialog::Mkdir(edit) | Dialog::Rename { edit, .. }, Reply::Changed { focus: name }) => {
+                self.changed_in(side, &edit.parent);
+                self.list(side, Some(edit.parent), Some(name.clone()), true);
+                self.side_mut(side).1.made = Some(name);
+            }
+            (Dialog::Mkdir(edit), Reply::OpFailed(e)) => {
+                self.dialog = Dialog::Mkdir(edit.failed(&e));
+            }
+            (Dialog::Rename { from, edit }, Reply::OpFailed(e)) => {
+                let edit = edit.failed(&e);
+                self.dialog = Dialog::Rename { from, edit };
+            }
+            (Dialog::Counting { chosen, .. }, Reply::Counted(count)) => {
+                self.dialog = Dialog::ConfirmDelete { chosen, count };
+            }
+            (
+                Dialog::Deleting { total, .. },
+                Reply::Deleted {
+                    done,
+                    errors,
+                    cancelled,
+                },
+            ) => {
+                let folder = self.side(side).0.path.clone();
+                self.changed_in(side, &folder);
+                if errors.is_empty() && !cancelled {
+                    self.notice = Some(tr!(fm_deleted, counted(done as usize, Noun::Item)));
+                    return;
+                }
+                let lost = match errors.last() {
+                    Some((_, FsError::Disconnected(why))) => Some(why.clone()),
+                    _ => None,
+                };
+                self.dialog = Dialog::DeleteReport {
+                    done,
+                    total,
+                    cancelled,
+                    errors,
+                };
+                if let Some(why) = lost {
+                    self.lost(side, &why);
+                }
+            }
+            (_, Reply::OpFailed(e)) => self.notice = Some(safe(&e.to_string())),
             _ => {}
         }
     }
@@ -376,6 +602,12 @@ impl Manager {
         feed.start = None;
         feed.asked = None;
         pane.set_listing(path, entries, focus.as_deref());
+        if let Some(name) = feed.made.take()
+            && pane.current().is_none_or(|e| e.name != name)
+            && pane.entries().iter().any(|e| e.name == name)
+        {
+            self.notice = Some(tr!(fm_out_of_sight, display_name(&name)));
+        }
     }
 
     /// The connection works, but the folder cannot be opened.
@@ -406,14 +638,164 @@ impl Manager {
                     folder: None,
                 });
                 self.local_feed.worker = None;
+                if self.active == Side::Local {
+                    self.end_dialog(why);
+                }
             }
         }
+    }
+
+    // ------------------------------------------------- folders, names, deletion
+
+    /// To the thread of the active pane. `None`: there is no thread.
+    fn request(&mut self, cmd: Cmd) -> Option<u64> {
+        let id = self.last_request + 1;
+        let feed = self.side_mut(self.active).1;
+        feed.worker.as_ref()?.send(cmd);
+        feed.requests.push_back(id);
+        self.last_request = id;
+        Some(id)
+    }
+
+    fn ask_folder_name(&mut self) {
+        let parent = self.pane().path.clone();
+        if !parent.0.is_empty() {
+            self.dialog = Dialog::Mkdir(NameInput::new(parent, ""));
+        }
+    }
+
+    /// For the entry under the cursor, whatever is marked.
+    fn ask_new_name(&mut self) {
+        let pane = self.pane();
+        let Some(from) = pane.current().map(|e| e.name.clone()) else {
+            return;
+        };
+        // What cannot be shown as it is would be changed without a word.
+        let text = std::str::from_utf8(&from).ok();
+        let text = text.filter(|t| display_name(t.as_bytes()) == *t);
+        let edit = NameInput::new(pane.path.clone(), text.unwrap_or_default());
+        self.dialog = Dialog::Rename { from, edit };
+    }
+
+    /// `from` is the old name, if there is one.
+    fn on_name_key(&mut self, from: Option<Vec<u8>>, mut edit: NameInput, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => return,
+            _ if edit.request.is_some() => {}
+            KeyCode::Enter => {
+                let name = edit.input.value().into_bytes();
+                if from.as_ref() == Some(&name) {
+                    return;
+                }
+                let valid = match self.active {
+                    Side::Local => valid_local_name(&name),
+                    Side::Remote => valid_name(&name),
+                };
+                if valid {
+                    let parent = edit.parent.clone();
+                    let request = self.request(match from.clone() {
+                        Some(from) => Cmd::Rename {
+                            parent,
+                            from,
+                            to: name,
+                        },
+                        None => Cmd::Mkdir { parent, name },
+                    });
+                    // Without a thread the error is why.
+                    if request.is_some() {
+                        edit.error = None;
+                        edit.request = request;
+                    }
+                } else {
+                    edit.error = Some(tr!(fm_bad_name).into());
+                }
+            }
+            _ => {
+                let has_worker = self.side(self.active).1.worker.is_some();
+                if edit.input.handle(k) && has_worker {
+                    edit.error = None;
+                }
+            }
+        }
+        self.dialog = match from {
+            Some(from) => Dialog::Rename { from, edit },
+            None => Dialog::Mkdir(edit),
+        };
+    }
+
+    /// Counts what would be deleted; the question comes after that.
+    fn ask_to_delete(&mut self) {
+        let pane = self.pane();
+        let targets = pane.targets().into_iter();
+        // Not `is_folder`: of a link to a folder, only the link is deleted.
+        let path = |e: &super::fs::Entry| (pane.path.join(&e.name), e.meta.kind == Kind::Dir);
+        let paths: Vec<_> = targets.map(path).collect();
+        let hidden = pane.hidden_marks();
+        if paths.is_empty() {
+            if hidden > 0 {
+                self.notice = Some(tr!(fm_all_hidden, hidden));
+            }
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = self.request(Cmd::Count {
+            paths: paths.clone(),
+            cancel: cancel.clone(),
+        });
+        if let Some(request) = request {
+            self.dialog = Dialog::Counting {
+                chosen: Chosen { paths, hidden },
+                cancel,
+                request,
+            };
+        }
+    }
+
+    fn delete(&mut self, chosen: Chosen, total: u64) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let request = self.request(Cmd::Delete {
+            paths: chosen.paths,
+            cancel: cancel.clone(),
+        });
+        if let Some(request) = request {
+            self.dialog = Dialog::Deleting {
+                done: 0,
+                total,
+                cancel,
+                request,
+            };
+        }
+    }
+
+    /// What `y` agrees to.
+    pub fn question(&self, chosen: &Chosen, total: u64) -> String {
+        let what = match &chosen.paths[..] {
+            [one] => chosen_name(one),
+            several => tr!(fm_selected, several.len()),
+        };
+        let place = match self.active {
+            Side::Local => tr!(fm_on_this_computer).to_string(),
+            Side::Remote => tr!(fm_on_host, display_name(self.host.as_bytes())),
+        };
+        tr!(
+            fm_delete_question,
+            what,
+            counted(total as usize, Noun::Item),
+            place
+        )
     }
 
     // ---------------------------------------------------------------- input
 
     /// Everything but Ctrl+C, which closes any window.
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
+        self.notice = None;
+        let action = self.on_dialog_key(k);
+        self.catch_up();
+        action
+    }
+
+    fn on_dialog_key(&mut self, k: KeyEvent) -> Action {
         match std::mem::replace(&mut self.dialog, Dialog::None) {
             Dialog::None => return self.on_plain_key(k),
             Dialog::Filter => self.on_filter_key(k),
@@ -424,14 +806,35 @@ impl Manager {
                     self.dialog = Dialog::Help;
                 }
             }
+            Dialog::Mkdir(edit) => self.on_name_key(None, edit, k),
+            Dialog::Rename { from, edit } => self.on_name_key(Some(from), edit, k),
+            Dialog::Counting { cancel, .. } if k.code == KeyCode::Esc => {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            Dialog::ConfirmDelete { chosen, count } => match k.code {
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => {}
+                KeyCode::Char('y' | 'Y') if !has_modifier(k) => self.delete(chosen, count),
+                _ => self.dialog = Dialog::ConfirmDelete { chosen, count },
+            },
+            dialog @ (Dialog::Counting { .. } | Dialog::Deleting { .. }) => {
+                // The window stays until the thread has stopped.
+                if let (Dialog::Deleting { cancel, .. }, KeyCode::Esc) = (&dialog, k.code) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.dialog = dialog;
+            }
+            report @ Dialog::DeleteReport { .. } => {
+                let closes = [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('q')];
+                if !closes.contains(&k.code) {
+                    self.dialog = report;
+                }
+            }
         }
         Action::Stay
     }
 
     fn on_plain_key(&mut self, k: KeyEvent) -> Action {
-        if k.modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if has_modifier(k) {
             return Action::Stay;
         }
         let ready = self.is_ready(self.active);
@@ -447,6 +850,7 @@ impl Manager {
             KeyCode::Char('R') => {
                 self.refresh(Side::Local);
                 if self.is_stuck(Side::Remote) {
+                    self.forget_start(Side::Remote);
                     return Action::Reconnect;
                 }
                 match self.link {
@@ -498,6 +902,11 @@ impl Manager {
             KeyCode::Char('S') => pane.set_reverse(!pane.reverse()),
             KeyCode::Char('/') => self.dialog = Dialog::Filter,
             KeyCode::Char('g') => self.dialog = Dialog::Goto(TextArea::new("")),
+            // The thread may have ended; the pane says so.
+            _ if self.side(self.active).1.worker.is_none() => {}
+            KeyCode::Char('n') => self.ask_folder_name(),
+            KeyCode::Char('r') => self.ask_new_name(),
+            KeyCode::Char('d') | KeyCode::Delete => self.ask_to_delete(),
             _ => {}
         }
     }
@@ -580,6 +989,31 @@ impl Manager {
     }
 }
 
+impl NameInput {
+    fn new(parent: FsPath, text: &str) -> NameInput {
+        NameInput {
+            parent,
+            input: TextArea::new(text),
+            error: None,
+            request: None,
+        }
+    }
+
+    fn failed(mut self, e: &FsError) -> NameInput {
+        self.request = None;
+        self.error = Some(match e {
+            FsError::Exists => tr!(st_exists, display_name(self.input.value().as_bytes())),
+            e => safe(&e.to_string()),
+        });
+        self
+    }
+}
+
+fn has_modifier(k: KeyEvent) -> bool {
+    k.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 /// `~` is the home folder of that side, which on a server is where the channel
 /// starts. What is not absolute is relative to `base`.
 fn typed_path(side: Side, base: &FsPath, typed: &str) -> FsPath {
@@ -617,9 +1051,11 @@ mod tests {
     use super::*;
     use crate::files::fs::{Entry, Kind, Meta};
     use crate::files::local::LocalFs;
+    use crate::files::testing::{Faults, FaultyFs};
     use ratatui::crossterm::event::KeyModifiers;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
+    use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
@@ -1073,5 +1509,540 @@ mod tests {
         m.on_mouse(event(click, 45, 2));
         step(&mut m, &rx);
         assert_eq!(m.remote.path, root.join(b"one"));
+    }
+
+    // ------------------------------------------------- folders, names, deletion
+
+    fn until(m: &mut Manager, rx: &Receiver<FilesMsg>, done: impl Fn(&Manager) -> bool) {
+        while !done(m) {
+            step(m, rx);
+        }
+    }
+
+    fn settled(m: &Manager) -> bool {
+        !m.local.loading && !m.remote.loading && !m.is_busy()
+    }
+
+    /// `live`, with the server pane active and on a filesystem that can fail.
+    fn faulty() -> (
+        tempfile::TempDir,
+        Manager,
+        Receiver<FilesMsg>,
+        Arc<Mutex<Faults>>,
+    ) {
+        let (dir, mut m, rx) = live();
+        let fs = FaultyFs::new(LocalFs);
+        let faults = fs.faults.clone();
+        m.open_remote(Box::new(move || {
+            Ok(Connection {
+                fs: Box::new(fs),
+                kill: None,
+            })
+        }));
+        until(&mut m, &rx, settled);
+        key(&mut m, KeyCode::Tab);
+        (dir, m, rx, faults)
+    }
+
+    /// Puts the cursor of the active pane on this entry.
+    fn go(m: &mut Manager, name: &str) {
+        let row = names(m.pane()).iter().position(|n| n == name);
+        m.pane().cursor = row.unwrap_or_else(|| panic!("no {name}"));
+    }
+
+    fn question(m: &Manager) -> String {
+        match &m.dialog {
+            Dialog::ConfirmDelete { chosen, count } => m.question(chosen, *count),
+            _ => panic!("no question"),
+        }
+    }
+
+    fn asked(m: &Manager) -> bool {
+        matches!(m.dialog, Dialog::ConfirmDelete { .. })
+    }
+
+    /// Presses `d` and waits for the question.
+    fn ask(m: &mut Manager, rx: &Receiver<FilesMsg>) {
+        press(m, "d");
+        until(m, rx, asked);
+    }
+
+    /// The name dialog that is open: its text and its error.
+    fn name_input(m: &Manager) -> (String, Option<String>) {
+        match &m.dialog {
+            Dialog::Mkdir(edit) | Dialog::Rename { edit, .. } => {
+                (edit.input.value(), edit.error.clone())
+            }
+            _ => panic!("no name is asked for"),
+        }
+    }
+
+    /// Types it instead of what the dialog began with.
+    fn submit(m: &mut Manager, name: &str) {
+        m.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        press(m, name);
+        key(m, KeyCode::Enter);
+    }
+
+    /// Blocks after every removal until the sender is dropped.
+    fn hold_removals(faults: &Mutex<Faults>) -> (Sender<()>, Receiver<()>) {
+        let (release, wait) = channel::<()>();
+        let (tell, removed) = channel();
+        faults.lock().unwrap().after_remove = Some(Box::new(move |_| {
+            let _ = tell.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(10));
+        }));
+        (release, removed)
+    }
+
+    #[test]
+    fn delete_needs_y_after_count() {
+        let (dir, mut m, rx) = live();
+        go(&mut m, "one");
+        press(&mut m, "dy");
+        assert!(matches!(m.dialog, Dialog::Counting { .. }));
+        until(&mut m, &rx, asked);
+        for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Tab] {
+            key(&mut m, code);
+            assert!(asked(&m), "{code:?}");
+        }
+        m.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(asked(&m));
+        for no in [KeyCode::Char('n'), KeyCode::Esc] {
+            assert_eq!(key(&mut m, no), Action::Stay);
+            assert!(matches!(m.dialog, Dialog::None));
+            press(&mut m, "y");
+            assert!(dir.path().join("one/two").exists());
+            ask(&mut m, &rx);
+        }
+        press(&mut m, "y");
+        assert!(matches!(m.dialog, Dialog::Deleting { total: 2, .. }));
+        until(&mut m, &rx, settled);
+        assert!(!dir.path().join("one").exists());
+        assert!(dir.path().join("three").exists() && dir.path().join("file").exists());
+        assert!(matches!(m.dialog, Dialog::None));
+        assert_eq!(m.notice.as_deref(), Some("Deleted: 2 items"));
+        // Both panes show this folder.
+        assert_eq!(names(&m.local), ["..", "three", "file"]);
+        assert_eq!(names(&m.remote), ["..", "three", "file"]);
+    }
+
+    #[test]
+    fn delete_text_names_host_and_count() {
+        let mut m = still();
+        m.active = Side::Remote;
+        let folder = (p("/work/old"), true);
+        let mut chosen = Chosen {
+            paths: vec![folder],
+            hidden: 0,
+        };
+        assert_eq!(
+            m.question(&chosen, 214),
+            "Permanently delete old/ (214 items) on web-1?"
+        );
+        chosen.paths.push((p("/work/a"), false));
+        chosen.paths.push((p("/work/b"), false));
+        assert_eq!(
+            m.question(&chosen, 214),
+            "Permanently delete 3 selected (214 items) on web-1?"
+        );
+        m.active = Side::Local;
+        chosen.paths = vec![(p("/work/a\x1b"), false)];
+        assert_eq!(
+            m.question(&chosen, 1),
+            "Permanently delete a\u{fffd} (1 item) on this computer?"
+        );
+    }
+
+    #[test]
+    fn delete_takes_a_link_and_not_its_folder() {
+        let (dir, mut m, rx) = live();
+        std::os::unix::fs::symlink(dir.path().join("one"), dir.path().join("link")).unwrap();
+        press(&mut m, "R");
+        until(&mut m, &rx, settled);
+        go(&mut m, "link");
+        ask(&mut m, &rx);
+        assert_eq!(
+            question(&m),
+            "Permanently delete link (1 item) on this computer?"
+        );
+        press(&mut m, "y");
+        until(&mut m, &rx, settled);
+        assert!(!dir.path().join("link").is_symlink());
+        assert!(dir.path().join("one/two").exists());
+    }
+
+    #[test]
+    fn a_listing_does_not_change_what_is_deleted() {
+        let (dir, mut m, rx) = live();
+        go(&mut m, "file");
+        ask(&mut m, &rx);
+        // The pane moves on, and there is a file of that name as well.
+        std::fs::write(dir.path().join("three/file"), "x").unwrap();
+        let three = m.local.path.join(b"three");
+        m.list(Side::Local, Some(three.clone()), None, false);
+        until(&mut m, &rx, settled);
+        assert_eq!((&m.local.path, names(&m.local).len()), (&three, 2));
+        press(&mut m, "*y");
+        until(&mut m, &rx, settled);
+        assert!(!dir.path().join("file").exists());
+        assert!(dir.path().join("three/file").exists());
+    }
+
+    #[test]
+    fn hidden_marks_are_not_deleted() {
+        let (dir, mut m, rx) = live();
+        press(&mut m, "*/file");
+        key(&mut m, KeyCode::Enter);
+        ask(&mut m, &rx);
+        let Dialog::ConfirmDelete { chosen, .. } = &m.dialog else {
+            panic!()
+        };
+        assert_eq!((chosen.paths.len(), chosen.hidden), (1, 2));
+        press(&mut m, "n/x");
+        key(&mut m, KeyCode::Enter);
+        press(&mut m, "d");
+        assert!(matches!(m.dialog, Dialog::None));
+        let notice = m.notice.clone().unwrap();
+        assert!(notice.contains('3'), "{notice}");
+        assert!(dir.path().join("file").exists() && dir.path().join("one").exists());
+        // It goes away with the next key.
+        key(&mut m, KeyCode::Down);
+        assert_eq!(m.notice, None);
+    }
+
+    #[test]
+    fn nothing_to_act_on() {
+        let mut m = still();
+        // On "..".
+        press(&mut m, "dr");
+        key(&mut m, KeyCode::Delete);
+        assert!(matches!(m.dialog, Dialog::None));
+        // No folder has been listed.
+        let (mut m, _rx) = new((p(""), p("")));
+        m.open_local();
+        press(&mut m, "ndr");
+        assert!(matches!(m.dialog, Dialog::None));
+    }
+
+    #[test]
+    fn keys_blocked_while_deleting() {
+        let (dir, mut m, rx, faults) = faulty();
+        let (release, removed) = hold_removals(&faults);
+        std::fs::write(dir.path().join("three/x"), "").unwrap();
+        press(&mut m, "*");
+        ask(&mut m, &rx);
+        press(&mut m, "y");
+        removed.recv_timeout(Duration::from_secs(10)).unwrap();
+        let state = |m: &Manager| {
+            let feed = |f: &Feed| (f.number, f.r#gen);
+            (m.active, feed(&m.local_feed), feed(&m.remote_feed))
+        };
+        let before = state(&m);
+        m.remote_feed.area = Rect::new(40, 0, 40, 12);
+        m.local_feed.area = Rect::new(0, 0, 40, 12);
+        m.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        key(&mut m, KeyCode::Tab);
+        key(&mut m, KeyCode::Enter);
+        assert_eq!(press(&mut m, "cRqdny"), Action::Stay);
+        assert_eq!(state(&m), before);
+        let cancelled = |m: &Manager| match &m.dialog {
+            Dialog::Deleting { cancel, .. } => cancel.load(Ordering::Relaxed),
+            _ => panic!("the window is closed"),
+        };
+        assert!(!cancelled(&m));
+        assert_eq!(key(&mut m, KeyCode::Esc), Action::Stay);
+        assert!(cancelled(&m));
+        drop(release);
+        until(&mut m, &rx, settled);
+        let Dialog::DeleteReport {
+            done: 1,
+            total: 5,
+            cancelled: true,
+            errors,
+        } = &m.dialog
+        else {
+            panic!("no report")
+        };
+        assert!(errors.is_empty());
+        assert!(!dir.path().join("file").exists() && dir.path().join("one/two").exists());
+        assert_eq!(names(&m.remote), ["..", "one", "three"]);
+        key(&mut m, KeyCode::Esc);
+        assert!(matches!(m.dialog, Dialog::None));
+    }
+
+    #[test]
+    fn esc_ends_the_counting() {
+        let (_dir, mut m, rx) = live();
+        go(&mut m, "one");
+        press(&mut m, "d");
+        let Dialog::Counting { cancel, .. } = &m.dialog else {
+            panic!()
+        };
+        let cancel = cancel.clone();
+        assert_eq!(press(&mut m, "RqcTy"), Action::Stay);
+        assert_eq!(key(&mut m, KeyCode::Esc), Action::Stay);
+        assert!(cancel.load(Ordering::Relaxed) && matches!(m.dialog, Dialog::None));
+        // Whatever the answer is, it is not the one for the next question.
+        go(&mut m, "file");
+        press(&mut m, "d");
+        step(&mut m, &rx);
+        assert!(matches!(m.dialog, Dialog::Counting { .. }));
+        step(&mut m, &rx);
+        assert!(question(&m).contains("file (1 item)"));
+    }
+
+    #[test]
+    fn dropping_manager_cancels_delete() {
+        let (dir, mut m, rx, faults) = faulty();
+        let (release, removed) = hold_removals(&faults);
+        std::fs::write(dir.path().join("another"), "").unwrap();
+        press(&mut m, "R");
+        until(&mut m, &rx, settled);
+        press(&mut m, "*");
+        ask(&mut m, &rx);
+        press(&mut m, "y");
+        removed.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(m);
+        drop(release);
+        // Both threads end, and with them the senders.
+        while rx.recv_timeout(Duration::from_secs(10)).is_ok() {}
+        assert_eq!(removed.try_iter().count(), 0, "it went on");
+        assert!(dir.path().join("one/two").exists());
+        let left = ["another", "file"].map(|f| dir.path().join(f).exists());
+        assert_eq!(left.iter().filter(|e| **e).count(), 1);
+    }
+
+    #[test]
+    fn errors_of_a_delete_are_reported() {
+        let (dir, mut m, rx, faults) = faulty();
+        faults.lock().unwrap().deny_remove = Some(b"file".to_vec());
+        press(&mut m, "*");
+        ask(&mut m, &rx);
+        press(&mut m, "y");
+        until(&mut m, &rx, settled);
+        let Dialog::DeleteReport { done, errors, .. } = &m.dialog else {
+            panic!()
+        };
+        let file = m.remote.path.join(b"file");
+        assert_eq!((*done, &errors[..]), (3, &[(file, FsError::Denied)][..]));
+        assert!(dir.path().join("file").exists());
+        assert_eq!(names(&m.local), ["..", "file"]);
+    }
+
+    #[test]
+    fn connection_lost_while_deleting() {
+        let (_dir, mut m, rx, faults) = faulty();
+        faults.lock().unwrap().lose_after_removals = Some(0);
+        press(&mut m, "*");
+        ask(&mut m, &rx);
+        press(&mut m, "y");
+        until(&mut m, &rx, settled);
+        let Dialog::DeleteReport { errors, .. } = &m.dialog else {
+            panic!("no report")
+        };
+        assert!(matches!(errors[0].1, FsError::Disconnected(_)));
+        assert!(matches!(m.link, Remote::Failed(_)));
+        assert_eq!(press(&mut m, "R"), Action::Stay);
+        key(&mut m, KeyCode::Enter);
+        assert!(matches!(m.dialog, Dialog::None));
+        assert_eq!(press(&mut m, "R"), Action::Reconnect);
+    }
+
+    #[test]
+    fn connection_lost_before_deleting() {
+        for wait in [false, true] {
+            let (_dir, mut m, rx, faults) = faulty();
+            go(&mut m, "one");
+            if wait {
+                ask(&mut m, &rx);
+                m.fail("gone");
+            } else {
+                faults.lock().unwrap().disconnected = true;
+                press(&mut m, "d");
+                until(&mut m, &rx, settled);
+            }
+            assert!(matches!(m.dialog, Dialog::None));
+            assert_eq!(press(&mut m, "R"), Action::Reconnect);
+        }
+    }
+
+    #[test]
+    fn mkdir_focuses_new_folder() {
+        let (dir, mut m, rx) = live();
+        press(&mut m, "nsome q");
+        key(&mut m, KeyCode::Enter);
+        until(&mut m, &rx, |m| settled(m) && current(&m.local) == "some q");
+        assert!(dir.path().join("some q").is_dir());
+        assert!(matches!(m.dialog, Dialog::None));
+        assert_eq!(m.notice, None);
+        assert!(names(&m.remote).contains(&"some q".to_string()));
+    }
+
+    #[test]
+    fn mkdir_error_keeps_input() {
+        let (_dir, mut m, rx) = live();
+        press(&mut m, "n");
+        for bad in ["", ".", "..", "a/b"] {
+            submit(&mut m, bad);
+            let (text, error) = name_input(&m);
+            assert_eq!((&*text, error.is_some()), (bad, true));
+            assert!(m.local_feed.requests.is_empty());
+        }
+        submit(&mut m, "three");
+        assert_eq!(name_input(&m).1, None);
+        // Nothing but Esc works until the answer is there.
+        key(&mut m, KeyCode::Enter);
+        press(&mut m, "x");
+        assert_eq!(m.local_feed.requests.len(), 1);
+        step(&mut m, &rx);
+        let exists = Some("three already exists".to_string());
+        assert_eq!(name_input(&m), ("three".into(), exists));
+        press(&mut m, "x");
+        assert_eq!(name_input(&m), ("threex".into(), None));
+    }
+
+    #[test]
+    fn new_name_that_is_out_of_sight() {
+        let (dir, mut m, rx) = live();
+        press(&mut m, "/on");
+        key(&mut m, KeyCode::Enter);
+        for name in ["xyz", ".on"] {
+            press(&mut m, "n");
+            submit(&mut m, name);
+            until(&mut m, &rx, |m| settled(m) && m.notice.is_some());
+            assert!(dir.path().join(name).is_dir());
+            assert_eq!((m.local.filter(), m.local.hidden()), ("on", false));
+            let notice = m.notice.clone().unwrap();
+            assert!(notice.contains(name), "{notice}");
+        }
+    }
+
+    #[test]
+    fn rename_uses_cursor_not_marks() {
+        let (dir, mut m, rx) = live();
+        go(&mut m, "one");
+        press(&mut m, " ");
+        go(&mut m, "file");
+        press(&mut m, "r");
+        // The old name is there, with the cursor at its end.
+        press(&mut m, "2");
+        assert_eq!(name_input(&m).0, "file2");
+        key(&mut m, KeyCode::Enter);
+        until(&mut m, &rx, |m| settled(m) && current(&m.local) == "file2");
+        assert!(dir.path().join("one").exists() && !dir.path().join("file").exists());
+        assert_eq!(m.local.marks.len(), 1);
+        // To the same name: nothing to do.
+        press(&mut m, "r");
+        key(&mut m, KeyCode::Enter);
+        assert!(matches!(m.dialog, Dialog::None));
+        assert!(m.local_feed.requests.is_empty());
+    }
+
+    #[test]
+    fn rename_existing_shows_error_and_keeps_input() {
+        let (dir, mut m, rx) = live();
+        go(&mut m, "file");
+        press(&mut m, "r");
+        submit(&mut m, "one");
+        step(&mut m, &rx);
+        let exists = Some("one already exists".to_string());
+        assert_eq!(name_input(&m), ("one".into(), exists));
+        assert!(dir.path().join("file").is_file() && dir.path().join("one/two").exists());
+    }
+
+    #[test]
+    fn unfaithful_names_are_not_edited() {
+        let (dir, mut m, rx) = live();
+        for old in [&b"caf\xe9"[..], b"a\x1bb", "a\u{202e}b".as_bytes()] {
+            let old_path = dir.path().join(std::ffi::OsStr::from_bytes(old));
+            std::fs::write(&old_path, "").unwrap();
+            press(&mut m, "R");
+            until(&mut m, &rx, settled);
+            go(&mut m, &display_name(old));
+            press(&mut m, "r");
+            assert_eq!(name_input(&m), (String::new(), None));
+            key(&mut m, KeyCode::Enter);
+            assert!(name_input(&m).1.is_some() && old_path.exists());
+            submit(&mut m, "plain");
+            until(&mut m, &rx, |m| settled(m) && current(&m.local) == "plain");
+            assert!(!old_path.exists());
+            std::fs::remove_file(dir.path().join("plain")).unwrap();
+        }
+    }
+
+    #[test]
+    fn answer_to_an_earlier_dialog() {
+        let (dir, mut m, rx) = live();
+        for (name, r#new) in [("three", false), ("fresh", true)] {
+            press(&mut m, "n");
+            submit(&mut m, name);
+            key(&mut m, KeyCode::Esc);
+            assert!(matches!(m.dialog, Dialog::None));
+            press(&mut m, "nother");
+            until(&mut m, &rx, |m| m.local_feed.requests.is_empty());
+            until(&mut m, &rx, settled);
+            assert_eq!(name_input(&m), ("other".into(), None));
+            assert!(dir.path().join(name).is_dir());
+            assert_eq!(names(&m.local).contains(&"fresh".to_string()), r#new);
+            key(&mut m, KeyCode::Esc);
+        }
+    }
+
+    #[test]
+    fn no_listing_while_counting() {
+        let (_dir, mut m, rx) = live();
+        press(&mut m, "n");
+        submit(&mut m, "new");
+        key(&mut m, KeyCode::Esc);
+        go(&mut m, "one");
+        press(&mut m, "d");
+        let before = m.local_feed.r#gen;
+        step(&mut m, &rx);
+        assert!(m.is_busy() && m.local_feed.r#gen == before);
+        // It is made up for.
+        until(&mut m, &rx, |m| asked(m) && settled(m));
+        assert!(names(&m.local).contains(&"new".to_string()));
+    }
+
+    #[test]
+    fn connection_lost_while_naming() {
+        let (_dir, mut m, rx, faults) = faulty();
+        faults.lock().unwrap().disconnected = true;
+        press(&mut m, "n");
+        submit(&mut m, "new");
+        step(&mut m, &rx);
+        assert!(matches!(m.link, Remote::Failed(_)));
+        let (text, error) = name_input(&m);
+        assert!(text == "new" && error.is_some());
+        press(&mut m, "x");
+        key(&mut m, KeyCode::Enter);
+        assert!(name_input(&m).1.is_some());
+        key(&mut m, KeyCode::Esc);
+        assert_eq!(press(&mut m, "R"), Action::Reconnect);
+    }
+
+    #[test]
+    fn refresh_forgets_a_start_folder_that_hangs() {
+        let (mut m, rx) = new((p("/slow/here"), p("/slow/there")));
+        let (_release, stuck) = hanging();
+        m.open(Side::Local, stuck);
+        let (_release2, stuck) = hanging();
+        m.open_remote(stuck);
+        assert_eq!(press(&mut m, "R"), Action::Stay);
+        assert_eq!(m.dirs(), (p("/slow/here"), p("/slow/there")));
+        make_late(&mut m.local_feed);
+        make_late(&mut m.remote_feed);
+        assert_eq!(press(&mut m, "R"), Action::Reconnect);
+        assert_eq!(m.dirs(), (p(""), p("")));
+        m.open_remote(local_disk());
+        until(&mut m, &rx, settled);
+        let start = fs_path(&std::env::current_dir().unwrap().canonicalize().unwrap());
+        assert_eq!(m.dirs(), (start.clone(), start));
     }
 }

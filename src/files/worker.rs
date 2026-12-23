@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 /// The least time between two `Deleting`.
 const UPDATE_EVERY: Duration = Duration::from_millis(100);
 /// How many errors of one deletion are kept.
-const MAX_ERRORS: usize = 100;
+pub const MAX_ERRORS: usize = 100;
 
 const BAD_NAME: &str = "invalid file name";
 const NOT_EMPTY: &str = "the folder is not empty";
