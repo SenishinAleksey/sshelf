@@ -32,6 +32,8 @@ const SHORTEST_PATH: usize = 6;
 /// The width of a dialog, and of the text in it.
 const DIALOG: u16 = 64;
 const DIALOG_TEXT: usize = DIALOG as usize - 2;
+/// With less of a name than this, the question would not tell what it is about.
+const SHORTEST_NAME: usize = 12;
 /// How many names or errors a dialog lists.
 const MOST_ROWS: usize = 10;
 /// A listing that takes longer is said to be loading.
@@ -66,27 +68,29 @@ pub fn draw_manager(f: &mut Frame, m: &mut Manager, t: &Theme) {
         None => hint_line(m, t),
     };
     f.render_widget(Paragraph::new(line), bottom);
+    let mut asked = false;
     match &m.dialog {
         Dialog::None | Dialog::Filter => {}
         Dialog::Goto(input) => {
             let hint = Line::styled(tr!(fm_goto_hint), t.dim());
-            draw_input(f, tr!(fm_goto), None, input, hint, t);
+            draw_input(f, tr!(fm_goto), Vec::new(), input, hint, t);
         }
         Dialog::Help => draw_help(f, t),
         Dialog::Mkdir(edit) => {
-            let parent = tail(&shown_path(m.active, &edit.parent), DIALOG_TEXT);
-            draw_name(f, tr!(fm_mkdir), parent, edit, t);
+            draw_name(f, tr!(fm_mkdir), vec![name_folder(m, edit)], edit, t);
         }
         Dialog::Rename { from, edit } => {
             let old = clip(&display_name(from), DIALOG_TEXT);
-            draw_name(f, tr!(fm_rename), old, edit, t);
+            draw_name(f, tr!(fm_rename), vec![name_folder(m, edit), old], edit, t);
         }
         Dialog::Counting { .. } => {
             let top = vec![Line::styled(tr!(fm_counting), t.dim())];
             let bottom = vec![hints(t, &[("Esc", tr!(h_cancel))])];
             draw_box(f, tr!(fm_delete), top, Rows::none(), bottom, t);
         }
-        Dialog::ConfirmDelete { chosen, count } => draw_question(f, m, chosen, *count, t),
+        Dialog::ConfirmDelete { chosen, count } => {
+            asked = draw_question(f, m, chosen, *count, t);
+        }
         Dialog::Deleting {
             done,
             total,
@@ -129,6 +133,7 @@ pub fn draw_manager(f: &mut Frame, m: &mut Manager, t: &Theme) {
             draw_box(f, tr!(fm_report_title), top, rows, bottom, t);
         }
     }
+    m.question_drawn(asked);
 }
 
 fn hint_line(m: &Manager, t: &Theme) -> Line<'static> {
@@ -380,7 +385,12 @@ fn shown_name(e: &Entry, width: u16) -> String {
     clip(&name, width as usize)
 }
 
-fn draw_name(f: &mut Frame, title: &str, above: String, edit: &NameInput, t: &Theme) {
+/// The pane behind the dialog may show another one by now.
+fn name_folder(m: &Manager, edit: &NameInput) -> String {
+    tail(&shown_path(m.active, &edit.parent), DIALOG_TEXT)
+}
+
+fn draw_name(f: &mut Frame, title: &str, above: Vec<String>, edit: &NameInput, t: &Theme) {
     let hint = match (&edit.error, edit.request) {
         (Some(e), _) => {
             let text = clip(e, text_width(f));
@@ -389,30 +399,31 @@ fn draw_name(f: &mut Frame, title: &str, above: String, edit: &NameInput, t: &Th
         (None, Some(_)) => Line::styled(tr!(fm_working), t.dim()),
         (None, None) => hints(t, &[("Enter", tr!(h_save)), ("Esc", tr!(h_cancel))]),
     };
-    draw_input(f, title, Some(above), &edit.input, hint, t);
+    draw_input(f, title, above, &edit.input, hint, t);
 }
 
 /// `above` is what the text is about.
 fn draw_input(
     f: &mut Frame,
     title: &str,
-    above: Option<String>,
+    mut above: Vec<String>,
     input: &TextArea,
     hint: Line,
     t: &Theme,
 ) {
-    let area = centered(f.area(), DIALOG, 5 + u16::from(above.is_some()));
+    let area = centered(f.area(), DIALOG, 5 + above.len() as u16);
     f.render_widget(Clear, area);
     let block = modal_block(t, title);
-    let mut inner = block.inner(area);
+    let inner = block.inner(area);
     f.render_widget(block, area);
-    if let Some(above) = above {
-        let [first, rest] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-        f.render_widget(Span::styled(above, t.dim()), first);
-        inner = rest;
-    }
-    let [line, _, below] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    // On a low screen the input and what is below it come first.
+    above.truncate(usize::from(inner.height.saturating_sub(2)));
+    let one = Constraint::Length(1);
+    let first = Constraint::Length(above.len() as u16);
+    let [first, line, _, below] =
+        Layout::vertical([first, one, Constraint::Min(0), one]).areas(inner);
+    let above: Vec<Line> = above.into_iter().map(Line::raw).collect();
+    f.render_widget(Paragraph::new(above).style(t.dim()), first);
     let [prompt, text] =
         Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(line);
     f.render_widget(Span::styled("› ", t.accent()), prompt);
@@ -470,13 +481,77 @@ fn wrapped(text: &str, width: usize, style: Style) -> impl Iterator<Item = Line<
     lines.map(move |line| Line::styled(line, style))
 }
 
-fn draw_question(f: &mut Frame, m: &Manager, chosen: &Chosen, count: u64, t: &Theme) {
+/// The question with as much of the name as fits, but not less than tells something.
+/// `None`: there is not enough room.
+fn fitting_question(
+    m: &Manager,
+    chosen: &Chosen,
+    count: u64,
+    width: usize,
+    height: usize,
+) -> Option<Vec<String>> {
+    let what = chosen.what();
+    let ask = |what: &str| wrap(&m.question(what, count), width);
+    let fits = |q: &Vec<String>| q.len() <= height && q.iter().all(|l| util::width(l) <= width);
+    // A longer name cannot fit however it is wrapped, and a server may send any length.
+    let around: usize = ask("").iter().map(|l| util::width(l)).sum();
+    let most = (width * height).saturating_sub(around);
+    let full = util::width(&what);
+    if full <= most {
+        let question = ask(&what);
+        if fits(&question) {
+            return Some(question);
+        }
+    }
+    // How many there are cannot be shortened.
+    let least = if chosen.paths.len() == 1 {
+        SHORTEST_NAME
+    } else {
+        usize::MAX
+    };
+    let mut shorter = (least..=most.min(full)).rev();
+    shorter.find_map(|w| Some(ask(&shorten(&what, w))).filter(fits))
+}
+
+/// Whether all that matters is on the screen: what, how many, where, what is kept, and
+/// the keys. The list of names and the folder are left out first, then the middle of a
+/// long name.
+fn draw_question(f: &mut Frame, m: &Manager, chosen: &Chosen, count: u64, t: &Theme) -> bool {
     let width = text_width(f);
-    let style = Style::new().add_modifier(Modifier::BOLD);
-    let mut top: Vec<Line> = wrapped(&m.question(chosen, count), width, style).collect();
-    let folder = chosen.paths.first().and_then(|(path, _)| path.parent());
-    if let Some(folder) = folder {
-        let folder = tail(&shown_path(m.active, &folder), width);
+    // Not until it counts.
+    let key = if m.takes_yes() { t.key() } else { t.dim() };
+    let keys = Line::from(vec![
+        Span::styled(" y", key),
+        Span::raw(tr!(yes)),
+        Span::styled("n", t.key()),
+        Span::raw(tr!(no)),
+    ]);
+    let mut bottom = Vec::new();
+    if chosen.hidden > 0 {
+        let text = tr!(fm_marks_kept, chosen.hidden);
+        bottom.extend(wrapped(&text, width, Style::new().fg(t.warn)));
+    }
+    bottom.push(keys);
+    let height = usize::from(f.area().height.saturating_sub(4)).saturating_sub(bottom.len());
+    let question = |height| fitting_question(m, chosen, count, width, height);
+    // The other two lines are the folder and an empty one.
+    let question = match question(height.saturating_sub(2)) {
+        Some(q) => Some((q, true)),
+        None => question(height).map(|q| (q, false)),
+    };
+    let keep = bottom.iter().all(|l| l.width() <= width);
+    let Some((question, with_folder)) = question.filter(|_| keep) else {
+        let top = wrapped(tr!(fm_too_small), width, Style::new().fg(t.warn)).collect();
+        draw_box(f, tr!(fm_delete), top, Rows::none(), Vec::new(), t);
+        return false;
+    };
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let mut top: Vec<Line> = question
+        .into_iter()
+        .map(|l| Line::styled(l, bold))
+        .collect();
+    if with_folder {
+        let folder = tail(&shown_path(m.active, &chosen.folder), width);
         top.push(Line::styled(folder, t.dim()));
     }
     let row = |i: usize| Line::raw(clip(&format!("  {}", chosen_name(&chosen.paths[i])), width));
@@ -486,18 +561,8 @@ fn draw_question(f: &mut Frame, m: &Manager, chosen: &Chosen, count: u64, t: &Th
         and_more: false,
         row: &row,
     };
-    let mut bottom = Vec::new();
-    if chosen.hidden > 0 {
-        let text = tr!(fm_marks_kept, chosen.hidden);
-        bottom.extend(wrapped(&text, width, Style::new().fg(t.warn)));
-    }
-    bottom.push(Line::from(vec![
-        Span::styled(" y", t.key()),
-        Span::raw(tr!(yes)),
-        Span::styled("n", t.key()),
-        Span::raw(tr!(no)),
-    ]));
     draw_box(f, tr!(fm_delete), top, rows, bottom, t);
+    true
 }
 
 /// "path: reason", with the end of the path if it is too long.
@@ -599,14 +664,30 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
     lines
 }
 
+/// Without the middle, if it is too long: names often differ only at the end.
+fn shorten(s: &str, w: usize) -> String {
+    if util::width(s) <= w {
+        return s.to_string();
+    }
+    let end = tail(s, w - w / 2);
+    let mut used = 0;
+    let start = s.chars().take_while(|c| {
+        used += util::width(c.encode_utf8(&mut [0; 4]));
+        used <= w / 2
+    });
+    start.collect::<String>() + &end
+}
+
 /// The end of a path that is too long says more than its beginning.
 fn tail(s: &str, w: usize) -> String {
     if util::width(s) <= w {
         return s.to_string();
     }
     let mut start = s.len();
-    for (i, _) in s.char_indices().rev() {
-        if util::width(&s[i..]) >= w {
+    let mut used = 0;
+    for (i, c) in s.char_indices().rev() {
+        used += util::width(c.encode_utf8(&mut [0; 4]));
+        if used >= w {
             break;
         }
         start = i;
@@ -988,6 +1069,7 @@ mod tests {
             (FsPath(b"/var/www".into()).join(name), n.ends_with('/'))
         };
         Chosen {
+            folder: FsPath(b"/var/www".into()),
             paths: names.iter().map(path).collect(),
             hidden,
         }
@@ -1041,7 +1123,7 @@ mod tests {
         let name = "0123456789".repeat(20) + "日本語" + &" x".repeat(20) + "/";
         for w in [100, 50, 40] {
             let screen = draw(&mut asking(&[&name], 0), w, 24);
-            let left = usize::from((w - DIALOG.min(w - 2)) / 2) + 1;
+            let left = usize::from((w - DIALOG.min(w.saturating_sub(2))) / 2) + 1;
             let inside = |l: &String| l.chars().skip(left).take_while(|c| *c != '│').collect();
             let text: Vec<String> = screen.iter().map(inside).collect();
             let bare = |s: &str| s.replace(' ', "");
@@ -1118,6 +1200,7 @@ mod tests {
     #[test]
     fn dialogs_on_tiny_screens() {
         let delete = |request| Dialog::Deleting {
+            folder: FsPath(b"/a".into()),
             done: 1,
             total: 2,
             cancel: Default::default(),
@@ -1172,6 +1255,75 @@ mod tests {
         let help = draw(&mut m, 80, 24).join("\n");
         for text in ["create a folder", "rename what", "d Delete", "q  "] {
             assert!(help.contains(text), "{text} in\n{help}");
+        }
+    }
+
+    /// On any screen either all that matters can be read, or `y` does nothing.
+    #[test]
+    fn question_is_whole_or_not_asked() {
+        let long = "0123456789".repeat(25) + "/";
+        let wide = "とても長い日本語のフォルダー名".repeat(6) + "/";
+        let bare = |s: &str| s.replace(' ', "");
+        let mut sizes = (0, 0);
+        for names in [
+            vec!["a/"],
+            vec![&*long],
+            vec![&*wide],
+            vec!["a", &*wide, "b"],
+        ] {
+            for (w, h) in (1..70)
+                .step_by(11)
+                .flat_map(|w| [1, 3, 5, 6, 7, 8, 9, 10, 13, 17].map(|h| (w, h)))
+            {
+                let mut m = asking(&names, 7);
+                let screen = draw(&mut m, w, h);
+                m.pass_time(Duration::from_secs(2));
+                press(&mut m, KeyCode::Char('y'));
+                // There is no thread, so the dialog is just closed.
+                if matches!(m.dialog, Dialog::ConfirmDelete { .. }) {
+                    sizes.0 += 1;
+                    if w > 30 && h > 9 {
+                        panic!("{w}x{h} is enough:\n{}", screen.join("\n"));
+                    }
+                    continue;
+                }
+                sizes.1 += 1;
+                let left = usize::from((w - DIALOG.min(w.saturating_sub(2))) / 2) + 1;
+                let inside = |l: &String| l.chars().skip(left).take_while(|c| *c != '│').collect();
+                let text = bare(&screen.iter().map(inside).collect::<Vec<String>>().concat());
+                let mut parts = vec![
+                    "(214 items)",
+                    "on web-1?",
+                    "NOT be deleted: 7",
+                    "y yes n no",
+                ];
+                let first = if names.len() == 1 {
+                    names[0]
+                } else {
+                    "3 selected"
+                };
+                let start: String = first.chars().take(3).collect();
+                parts.extend([&*start, if names.len() == 1 { "/" } else { "" }]);
+                for part in parts {
+                    assert!(
+                        text.contains(&bare(part)),
+                        "{w}x{h}: {part}\n{}",
+                        screen.join("\n")
+                    );
+                }
+            }
+        }
+        assert!(sizes.0 > 0 && sizes.1 > 0);
+        let screen = draw(&mut asking(&["a/"], 0), 60, 5).join("\n");
+        assert!(screen.contains("too small"), "{screen}");
+    }
+
+    #[test]
+    fn shortened_names_keep_both_ends() {
+        let mut m = asking(&[&("start-".to_string() + &"x".repeat(240) + "-end/")], 1);
+        let screen = draw(&mut m, 60, 10).join("\n");
+        for text in ["start-", "…", "-end/", "(214 items)"] {
+            assert!(screen.contains(text), "{text} in\n{screen}");
         }
     }
 }

@@ -338,6 +338,7 @@ keys! {
     fm_on_host,
     fm_on_this_computer,
     fm_marks_kept,
+    fm_too_small,
     fm_all_hidden,
     fm_more,
     fm_counting,

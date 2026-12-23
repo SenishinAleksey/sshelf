@@ -2008,6 +2008,7 @@ mod tests {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let shared = cancel.clone();
         b.manager().dialog = Dialog::Deleting {
+            folder: FsPath(Vec::new()),
             done: 0,
             total: 1,
             cancel: shared,
