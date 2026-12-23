@@ -431,6 +431,9 @@ impl Reader<'_> {
 
 impl Read for Reader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // A protocol error leaves a block half filled; it must not pass for a
+        // complete one when the caller reads on.
+        self.c.alive()?;
         loop {
             let left = &self.current[self.taken..];
             if !left.is_empty() {
@@ -560,7 +563,10 @@ impl Fs for Client {
     fn realpath(&mut self, p: &FsPath) -> Result<FsPath, FsError> {
         match self.call(&Request::RealPath(&p.0))? {
             Response::Names(names) => match names.into_iter().next() {
-                Some((path, _)) => Ok(FsPath(path)),
+                Some((path, _)) if path.starts_with(b"/") && !path.contains(&0) => Ok(FsPath(path)),
+                Some(_) => Err(FsError::Other(
+                    "the server sent an invalid absolute path".into(),
+                )),
                 None => Err(self.unexpected()),
             },
             other => Err(self.refusal(other)),
@@ -1208,6 +1214,78 @@ mod tests {
         drop(r);
         assert_eq!(fake.seen(4).len(), 1);
         assert_eq!(c.remove(&p("f")), Ok(()));
+    }
+
+    #[test]
+    fn protocol_error_is_not_followed_by_the_end() {
+        // The first block comes short, the second is past the end, and the reply
+        // for the rest of the first is too long.
+        let (_, mut c) = Fake::connect(&[], |kind, id, body| {
+            vec![match kind {
+                3 => handle(id),
+                5 if read_args(body).0 == 0 => data(id, b"start"),
+                5 if read_args(body).0 == 5 => data(id, &vec![0; read_args(body).1 + 1]),
+                5 => status(id, 1),
+                _ => status(id, 0),
+            }]
+        });
+        let mut r = c.reader(&p("f")).unwrap();
+        for _ in 0..4 {
+            let e = r.read(&mut [0; 10]).unwrap_err();
+            assert!(matches!(FsError::from(e), FsError::Disconnected(_)));
+        }
+    }
+
+    #[test]
+    fn close_error_is_reported_and_survived() {
+        let (fake, mut c) = Fake::connect(&[], |kind, id, _| {
+            vec![match kind {
+                3 => handle(id),
+                4 => status(id, 4),
+                _ => status(id, 0),
+            }]
+        });
+        let mut w = c.writer(&p("f"), WriteHow::CreateNew).unwrap();
+        w.write_all(b"x").unwrap();
+        assert_eq!(w.finish(), Err(FsError::Other("message".into())));
+        assert_eq!(fake.seen(4).len(), 1);
+        assert_eq!(c.remove(&p("f")), Ok(()));
+    }
+
+    #[test]
+    fn one_late_write_error_is_reported() {
+        let mut writes = 0;
+        let (fake, mut c) = Fake::connect(&[], move |kind, id, _| {
+            writes += u32::from(kind == 6);
+            vec![match kind {
+                3 => handle(id),
+                6 if writes == 7 => status(id, 4),
+                _ => status(id, 0),
+            }]
+        });
+        // Ten blocks: all are sent before the first reply is read.
+        let mut w = c.writer(&p("f"), WriteHow::CreateNew).unwrap();
+        w.write_all(&vec![0; 10 * 32768]).unwrap();
+        assert_eq!(w.finish(), Err(FsError::Other("message".into())));
+        assert_eq!(fake.seen(6).len(), 10);
+        assert_eq!(c.remove(&p("f")), Ok(()));
+    }
+
+    #[test]
+    fn realpath_must_be_absolute() {
+        for (path, good) in [
+            (&b"/home/me"[..], true),
+            (b"/C:/Users", true),
+            (b"", false),
+            (b"home", false),
+            (b"/a\0b", false),
+        ] {
+            let (_, mut c) = Fake::connect(&[], move |_, id, _| vec![listing(id, &[(path, 0)])]);
+            match c.realpath(&p(".")) {
+                Ok(p) => assert!(good && p.0 == path),
+                Err(e) => assert!(!good && matches!(e, FsError::Other(_))),
+            }
+        }
     }
 
     #[test]
