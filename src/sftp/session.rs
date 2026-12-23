@@ -8,7 +8,7 @@ use super::client::Client;
 use crate::files::fs::FsError;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -46,6 +46,7 @@ pub struct Opened {
 }
 
 /// Ends a channel from any thread, so that a call blocked on it returns.
+/// Does not wait for that: a call made right after `kill` may still succeed.
 #[derive(Clone)]
 pub struct KillHandle(Arc<dyn Fn() + Send + Sync>);
 
@@ -96,6 +97,21 @@ struct State {
     /// Connections still being closed.
     closing: usize,
     channels: Vec<Weak<Proc>>,
+    /// How many `ensure` calls wait for another thread.
+    #[cfg(test)]
+    waiting: usize,
+}
+
+impl Host {
+    /// Removes a socket that nobody answers on. Not after a `close`: that may
+    /// have killed the ssh we asked, and `end_master` needs the socket to reach
+    /// a master that is alive.
+    fn clear_socket(&self, epoch: u64, path: &Path) {
+        let st = self.state.lock().unwrap();
+        if st.epoch == epoch {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl Sessions {
@@ -133,13 +149,25 @@ impl Sessions {
     /// as the login takes; `close` cancels it.
     pub fn ensure(&self, host: &str) -> Result<(), ConnectError> {
         let host = self.host(host);
+        let epoch = host.state.lock().unwrap().epoch;
+        self.ensure_in(&host, epoch)
+    }
+
+    /// `ensure`, unless the host was closed since `epoch`.
+    fn ensure_in(&self, host: &Host, epoch: u64) -> Result<(), ConnectError> {
         let mut st = host.state.lock().unwrap();
-        let epoch = st.epoch;
+        if st.epoch != epoch {
+            return Err(cancelled());
+        }
         let mut joined = false;
         while st.busy || st.closing > 0 {
             // A login that is being closed is not worth joining.
             joined = st.closing == 0;
+            #[cfg(test)]
+            (st.waiting += 1);
             st = host.changed.wait(st).unwrap();
+            #[cfg(test)]
+            (st.waiting -= 1);
             if st.epoch != epoch {
                 return Err(cancelled());
             }
@@ -150,7 +178,7 @@ impl Sessions {
         st.busy = true;
         drop(st);
 
-        let mut outcome = self.0.log_in(&host, epoch);
+        let mut outcome = self.0.log_in(host, epoch);
         let mut st = host.state.lock().unwrap();
         if st.epoch != epoch {
             outcome = Err(cancelled());
@@ -179,13 +207,13 @@ impl Sessions {
         let args = self.0.channel_args(&host.name, socket);
         let mut cmd = background(&self.0.ssh_bin, &args);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let proc = {
+        let (proc, epoch) = {
             let mut st = host.state.lock().unwrap();
             self.0.check_open()?;
             let proc = self.0.spawn(&mut cmd)?;
             st.channels.retain(|c| c.strong_count() > 0);
             st.channels.push(Arc::downgrade(&proc));
-            proc
+            (proc, st.epoch)
         };
         let (r, w) = proc.streams();
         let e = match Client::new(Box::new(r), Box::new(w)) {
@@ -206,10 +234,15 @@ impl Sessions {
         if stderr.trim().is_empty() {
             return Err(ConnectError::Failed(e.to_string()));
         }
-        // While there is a master, a terminal login has nothing to add: the text
-        // is not about the login.
-        let master = socket.is_some_and(|s| PathBuf::from(s).exists());
-        Err(self.0.reason(&stderr, !master))
+        let reason = self.0.reason(&stderr);
+        if reason == ConnectError::NeedsTerminal && socket.is_some_and(|s| Path::new(s).exists()) {
+            // With a live master the text is not about the login, and a login in
+            // the terminal has nothing to add. A dead one has to be cleared away
+            // first, or that login would not become a master.
+            self.ensure_in(&host, epoch)?;
+            return Err(ConnectError::Failed(last_line(&stderr)));
+        }
+        Err(reason)
     }
 
     /// Ends the host's connection with its channels and cancels a login in
@@ -365,8 +398,9 @@ impl Inner {
         proc.kill();
         let stderr = proc.stderr();
         Ok(Err(match status {
-            Some(status) if stderr.trim().is_empty() => format!("ssh: {status}"),
-            _ => stderr,
+            _ if !stderr.trim().is_empty() => stderr,
+            Some(status) => format!("ssh: {status}"),
+            None => "ssh: no answer".into(),
         }))
     }
 
@@ -375,7 +409,7 @@ impl Inner {
         if !self.shared {
             let probe = self.channel_args(&host.name, None);
             let result = self.run(host, epoch, &probe, None)?;
-            return result.map_err(|stderr| self.reason(&stderr, false));
+            return result.map_err(|stderr| self.reason(&stderr));
         }
         let Some(socket) = self.socket(host) else {
             return Err(ConnectError::Failed(
@@ -389,7 +423,7 @@ impl Inner {
                 return Ok(());
             }
             // Left by a dead master. With it in place ssh would not become one.
-            let _ = std::fs::remove_file(&path);
+            host.clear_socket(epoch, &path);
         }
         let login = self.login_args(&host.name, socket, true);
         let mut result = self.run(host, epoch, &login, None)?;
@@ -403,17 +437,16 @@ impl Inner {
             };
         }
         result.map_err(|stderr| {
-            let _ = std::fs::remove_file(&path);
-            self.reason(&stderr, true)
+            host.clear_socket(epoch, &path);
+            self.reason(&stderr)
         })
     }
 
-    /// `classify`, except where a login in the terminal would not help.
-    fn reason(&self, stderr: &str, terminal_helps: bool) -> ConnectError {
+    /// `classify`, except that a login in the terminal is of no use to channels
+    /// that do not share it.
+    fn reason(&self, stderr: &str) -> ConnectError {
         match classify(stderr) {
-            ConnectError::NeedsTerminal if !(self.shared && terminal_helps) => {
-                ConnectError::Failed(last_line(stderr))
-            }
+            ConnectError::NeedsTerminal if !self.shared => ConnectError::Failed(last_line(stderr)),
             e => e,
         }
     }
@@ -556,13 +589,16 @@ impl Proc {
         let _ = child.kill();
     }
 
-    /// Waits for the process to end; `None` if it did not within `limit`.
+    /// Waits for the process to end. `None` if it did not within `limit`, or if
+    /// its status is lost: with SIGCHLD ignored, which we may have inherited, the
+    /// system reaps it by itself.
     fn wait(&self, limit: Option<Duration>) -> Option<ExitStatus> {
         let start = Instant::now();
         loop {
             // Locked only for a moment, so that `kill` gets its turn.
-            if let Ok(Some(status)) = self.child.lock().unwrap().try_wait() {
-                return Some(status);
+            match self.child.lock().unwrap().try_wait() {
+                Ok(None) => {}
+                ended => return ended.ok().flatten(),
             }
             if limit.is_some_and(|l| start.elapsed() >= l) {
                 return None;
@@ -648,7 +684,6 @@ mod tests {
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
     use std::sync::mpsc;
 
     const COMMON: [&str; 5] = [
@@ -880,6 +915,65 @@ mod tests {
         assert_eq!(proc.stderr().len(), MAX_STDERR);
     }
 
+    /// Finds the argument of `-S`.
+    const FIND_SOCKET: &str = r#"prev=; for a; do [ "$prev" = -S ] && sock=$a; prev=$a; done"#;
+
+    fn socket(s: &Sessions) -> PathBuf {
+        PathBuf::from(s.0.socket(&s.host("h")).unwrap())
+    }
+
+    #[test]
+    fn a_cancelled_login_still_ends_the_master() {
+        // The master detached, but the ssh that started it lingers.
+        let login = "*) touch $sock $DIR/started; exec sleep 60;;";
+        // There is a master, but the check is slow.
+        let check = "*'-O check'*) touch $DIR/started; exec sleep 60;;";
+        for (branch, connected) in [(login, false), (check, true)] {
+            let (dir, s) = fake_ssh(&format!(
+                "{FIND_SOCKET}; case \"$*\" in \
+                 *'-O exit'*) touch $DIR/exited; rm $sock;; {branch} esac"
+            ));
+            if connected {
+                std::fs::write(socket(&s.0), "").unwrap();
+            }
+            let sessions = s.0.clone();
+            let login = std::thread::spawn(move || sessions.ensure("h"));
+            eventually("ssh runs", || dir.path().join("started").exists());
+            s.0.close("h");
+            assert_eq!(login.join().unwrap(), Err(cancelled()));
+            eventually("the master is told to exit", || {
+                dir.path().join("exited").exists()
+            });
+            eventually("the socket goes away", || !socket(&s.0).exists());
+        }
+    }
+
+    #[test]
+    fn refused_channel_with_and_without_a_master() {
+        let denied = "u@h: Permission denied (password).";
+        for (check, expected) in [(1, ConnectError::NeedsTerminal), (0, failed(denied))] {
+            let (_dir, s) = fake_ssh(&format!(
+                "case \"$*\" in *'-O check'*) exit {check};; *'-O exit'*) exit 1;; esac; \
+                 echo '{denied}' >&2; exit 255"
+            ));
+            std::fs::write(socket(&s.0), "").unwrap();
+            assert_eq!(failure(s.0.open("h")), expected);
+            // A stale one would keep the terminal login from becoming a master.
+            assert_eq!(socket(&s.0).exists(), check == 0);
+        }
+    }
+
+    #[test]
+    fn wait_ends_when_the_status_is_lost() {
+        let proc = Proc::spawn(&mut background("true", &[])).unwrap();
+        let pid = proc.child.lock().unwrap().id() as libc::pid_t;
+        // SAFETY: the pid is of the child started above.
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(proc.wait(None)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None));
+    }
+
     #[test]
     fn missing_ssh() {
         let s = Closing(Sessions::new("/nonexistent/ssh".into(), None));
@@ -905,8 +999,7 @@ mod tests {
             })
             .collect();
         eventually("everyone waits", || {
-            // Ours, the map's and one for each thread.
-            Arc::strong_count(&s.0.host("h")) == 6
+            s.0.host("h").state.lock().unwrap().waiting == 3
         });
         std::fs::write(dir.path().join("go"), "").unwrap();
         for t in threads {
@@ -1019,6 +1112,22 @@ mod tests {
             });
             sshd
         }
+
+        /// To the processes that serve the connections: children of sshd and
+        /// their children.
+        fn signal_connections(&self, signal: &str) {
+            let mut parents = self.child.id().to_string();
+            for _ in 0..2 {
+                let found = Command::new("pgrep").args(["-d,", "-P", &parents]).output();
+                parents = String::from_utf8(found.unwrap().stdout).unwrap();
+                parents.truncate(parents.trim_end().len());
+                let sent = Command::new("kill")
+                    .arg(signal)
+                    .args(parents.split(','))
+                    .status();
+                assert!(sent.unwrap().success());
+            }
+        }
     }
 
     impl Drop for Sshd {
@@ -1086,7 +1195,24 @@ mod tests {
         list(&mut two.client);
         // Ending one channel leaves the connection and the other channel.
         one.kill.kill();
-        assert!(one.client.list(&FsPath(b"/".into())).is_err());
+        // The master has the pipes too and closes them a moment later.
+        eventually("the channel ends", || {
+            one.client.list(&FsPath(b"/".into())).is_err()
+        });
+        list(&mut two.client);
+
+        // Over a link that hangs, killing the channel still ends a blocked read.
+        let Opened { mut client, kill } = s.open("web").unwrap();
+        sshd.signal_connections("-STOP");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(client.list(&FsPath(b"/".into())).is_err()));
+        let early = rx.recv_timeout(Duration::from_millis(200));
+        kill.kill();
+        let late = rx.recv_timeout(Duration::from_secs(5));
+        // Before any assertion: stopped processes would outlive the test.
+        sshd.signal_connections("-CONT");
+        assert!(early.is_err());
+        assert_eq!(late, Ok(true));
         list(&mut two.client);
 
         // The master dies and leaves its socket behind.
