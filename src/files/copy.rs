@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Bytes between two looks at `Ctl::cancel`.
 const BLOCK: usize = 32 * 1024;
 
+const SPECIAL_BITS_REMOVED: &str = "special permission bits (setuid, setgid, sticky) were removed";
+
 /// What to do if the target exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
@@ -35,7 +37,8 @@ pub enum InPlaceWhy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done {
-        /// The file is copied, but not its time or permissions.
+        /// The file is copied, but something about its time or permissions is not as
+        /// it should be.
         warning: Option<String>,
     },
     /// Nothing was changed. `target` describes what a link leads to; its kind is
@@ -48,7 +51,7 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopyError {
     pub error: FsError,
-    /// A temporary file that is, or after a lost connection may be, still there.
+    /// A temporary file that is, or may be, still there.
     pub leftover: Option<FsPath>,
 }
 
@@ -209,8 +212,10 @@ fn remove_if_there(fs: &mut dyn Fs, p: &FsPath) -> Result<(), FsError> {
 
 /// The temporary file could not be created.
 fn not_created(error: FsError, temp: &FsPath) -> CopyError {
-    // The request may have got through before the connection was lost.
-    let unsure = matches!(error, FsError::Disconnected(_));
+    // The request may have got through before the connection was lost. And nobody
+    // else picks a random name: if it is taken, the server created the file and
+    // failed after that.
+    let unsure = matches!(error, FsError::Disconnected(_) | FsError::Exists);
     CopyError {
         error,
         leftover: unsure.then(|| temp.clone()),
@@ -367,13 +372,17 @@ impl Job<'_, '_> {
             // Windows has no permissions to copy, and 0600 would surprise.
             None => self.source.mode.or(Some(0o644)),
         };
+        // The system clears these bits too when the contents change.
+        let special = old_file.and_then(|old| old.mode).unwrap_or(0) & 0o7000 != 0;
         let mode = mode.map(|m| m & 0o777);
         let mtime = self.source.mtime;
         let ready = copied.and_then(|copied| {
             self.check_length(copied).map_err(Failure::source)?;
             let warning = apply_attrs(self.dst, &temp, mode, mtime).map_err(Failure::target)?;
             self.ctl.check().map_err(Failure::source)?;
-            Ok(warning)
+            let special = special.then(|| SPECIAL_BITS_REMOVED.to_string());
+            let warnings: Vec<String> = warning.into_iter().chain(special).collect();
+            Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
         });
         let warning = match ready {
             Ok(warning) => warning,
@@ -652,10 +661,37 @@ mod tests {
 
     #[test]
     fn replace_drops_setuid_of_the_target() {
+        for special in [0o4000, 0o2000, 0o1000] {
+            let mut s = setup_old();
+            LocalFs
+                .set_attrs(&s.to, Some(special | 0o750), None)
+                .unwrap();
+            let text = warning(s.copy(How::Replace));
+            assert_eq!(text, SPECIAL_BITS_REMOVED);
+            s.assert_copied();
+            assert_eq!(mode(&s.to), 0o750);
+        }
+        // Together with another warning.
         let mut s = setup_old();
         LocalFs.set_attrs(&s.to, Some(0o4750), None).unwrap();
-        assert_eq!(s.copy(How::Replace), DONE);
-        assert_eq!(mode(&s.to), 0o750);
+        s.dst.faults().fail_attrs = Some(FsError::Denied);
+        let text = warning(s.copy(How::Replace));
+        assert!(text.starts_with("modification time not set"));
+        assert!(text.ends_with(&format!("; {SPECIAL_BITS_REMOVED}")));
+    }
+
+    #[test]
+    fn temporary_created_by_a_failed_request_is_reported() {
+        // First the file with the data, then the one that shows the owner.
+        for mut s in [setup(), setup_old()] {
+            s.dst.faults().create_then_fail = true;
+            let before = s.names();
+            let e = s.copy(How::Replace).unwrap_err();
+            assert_eq!(e.error, FsError::Exists);
+            let mut names = s.names();
+            names.retain(|n| !before.contains(n));
+            assert_eq!(names, [e.leftover.unwrap().file_name().to_vec()]);
+        }
     }
 
     #[test]

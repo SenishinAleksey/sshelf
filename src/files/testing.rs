@@ -21,6 +21,9 @@ pub struct Faults {
     pub fail_rename: bool,
     /// No new files.
     pub deny_create: bool,
+    /// New files are created, but reported as `Exists`: what a server that fails
+    /// after creating one looks like.
+    pub create_then_fail: bool,
     /// Files whose names end like this cannot be removed; empty means all.
     pub deny_remove: Option<Vec<u8>>,
     /// `set_attrs` fails with this and changes nothing.
@@ -239,7 +242,12 @@ impl Fs for FaultyFs {
             return Err(FsError::Denied);
         }
         let left = faults.fail_write_after.clone();
+        let create_then_fail = faults.create_then_fail && how == WriteHow::CreateNew;
         drop(faults);
+        if create_then_fail {
+            self.inner.writer(p, how)?.finish()?;
+            return Err(FsError::Exists);
+        }
         let faults = self.faults.clone();
         let limit = Limit { left, faults };
         Ok(Box::new(FaultyWriter(self.inner.writer(p, how)?, limit)))
