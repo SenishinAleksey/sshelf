@@ -6,5 +6,6 @@ pub mod copy;
 pub mod fs;
 pub mod local;
 pub mod path;
+pub mod queue;
 #[cfg(test)]
 pub mod testing;

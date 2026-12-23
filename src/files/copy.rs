@@ -127,7 +127,7 @@ fn source_changed() -> FsError {
 }
 
 /// What has the name `p`, or what it leads to if it is a link that works.
-fn find(fs: &mut dyn Fs, p: &FsPath) -> Result<Option<Meta>, FsError> {
+pub(super) fn find(fs: &mut dyn Fs, p: &FsPath) -> Result<Option<Meta>, FsError> {
     let meta = match fs.lstat(p) {
         Ok(meta) => meta,
         Err(FsError::NotFound) => return Ok(None),
