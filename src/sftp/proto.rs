@@ -17,6 +17,7 @@ const READ: u8 = 5;
 const WRITE: u8 = 6;
 const LSTAT: u8 = 7;
 const SETSTAT: u8 = 9;
+const FSETSTAT: u8 = 10;
 const OPENDIR: u8 = 11;
 const READDIR: u8 = 12;
 const REMOVE: u8 = 13;
@@ -47,7 +48,6 @@ const ATTR_EXTENDED: u32 = 0x8000_0000;
 pub const OPEN_READ: u32 = 0x1;
 pub const OPEN_WRITE: u32 = 0x2;
 pub const OPEN_CREAT: u32 = 0x8;
-pub const OPEN_TRUNC: u32 = 0x10;
 /// Fail if the name is taken.
 pub const OPEN_EXCL: u32 = 0x20;
 
@@ -82,6 +82,8 @@ pub enum Request<'a> {
     Stat(&'a [u8]),
     LStat(&'a [u8]),
     SetStat(&'a [u8], &'a Attrs),
+    /// `SetStat` for an open file, by handle.
+    FSetStat(&'a [u8], &'a Attrs),
     Open {
         path: &'a [u8],
         flags: u32,
@@ -120,6 +122,7 @@ impl Request<'_> {
             Request::Stat(_) => STAT,
             Request::LStat(_) => LSTAT,
             Request::SetStat(..) => SETSTAT,
+            Request::FSetStat(..) => FSETSTAT,
             Request::Open { .. } => OPEN,
             Request::Read { .. } => READ,
             Request::Write { .. } => WRITE,
@@ -149,8 +152,10 @@ impl Request<'_> {
             | Request::LStat(s)
             | Request::RmDir(s)
             | Request::Remove(s) => put_string(&mut p, s),
-            Request::SetStat(path, attrs) | Request::MkDir(path, attrs) => {
-                put_string(&mut p, path);
+            Request::SetStat(target, attrs)
+            | Request::FSetStat(target, attrs)
+            | Request::MkDir(target, attrs) => {
+                put_string(&mut p, target);
                 put_attrs(&mut p, attrs);
             }
             Request::Open { path, flags, attrs } => {
@@ -492,6 +497,11 @@ mod tests {
             (
                 Request::SetStat(b"p", &all),
                 9,
+                [p.clone(), all_bytes.clone()].concat(),
+            ),
+            (
+                Request::FSetStat(b"p", &all),
+                10,
                 [p.clone(), all_bytes].concat(),
             ),
             (

@@ -475,6 +475,8 @@ struct Writer<'a> {
     pending: VecDeque<(u32, ())>,
     /// The first failure; the file is incomplete, so nothing more is written.
     failed: Option<FsError>,
+    /// Whether there may be old contents after the new ones.
+    overwrite: bool,
 }
 
 impl Writer<'_> {
@@ -544,6 +546,13 @@ impl FileWriter for Writer<'_> {
     fn finish(mut self: Box<Self>) -> Result<(), FsError> {
         // On failure dropping `self` closes the file.
         self.settle()?;
+        if let Some(handle) = self.handle.as_ref().filter(|_| self.overwrite) {
+            let attrs = Attrs {
+                size: Some(self.offset),
+                ..Attrs::default()
+            };
+            self.c.run(&Request::FSetStat(handle, &attrs))?;
+        }
         match self.handle.take() {
             Some(handle) => self.c.run(&Request::Close(&handle)),
             None => Ok(()),
@@ -676,13 +685,13 @@ impl Fs for Client {
         how: WriteHow,
     ) -> Result<Box<dyn FileWriter + 'a>, FsError> {
         let (how_flag, mode) = match how {
-            WriteHow::CreateNew => (proto::OPEN_EXCL, Some(0o600)),
+            WriteHow::CreateNew => (proto::OPEN_CREAT | proto::OPEN_EXCL, Some(0o600)),
             // No mode: some servers would apply it to an existing file.
-            WriteHow::Truncate => (proto::OPEN_TRUNC, None),
+            WriteHow::Overwrite => (0, None),
         };
         let response = self.call(&Request::Open {
             path: &p.0,
-            flags: proto::OPEN_WRITE | proto::OPEN_CREAT | how_flag,
+            flags: proto::OPEN_WRITE | how_flag,
             attrs: &mode_only(mode),
         })?;
         let handle = match (response, how) {
@@ -698,6 +707,7 @@ impl Fs for Client {
             buf: Vec::new(),
             pending: VecDeque::new(),
             failed: None,
+            overwrite: how == WriteHow::Overwrite,
         }))
     }
 }
@@ -949,18 +959,47 @@ mod tests {
     }
 
     #[test]
-    fn truncate_keeps_the_mode() {
+    fn overwrite_keeps_the_mode_and_cuts_the_tail_at_the_end() {
         let Some((_d, root, mut c)) = setup() else {
             return;
         };
         let a = root.join(b"a");
         put(&mut c, &a, b"a longer text");
         c.set_attrs(&a, Some(0o751), None).unwrap();
-        let mut w = c.writer(&a, WriteHow::Truncate).unwrap();
+        let mut w = c.writer(&a, WriteHow::Overwrite).unwrap();
+        w.write_all(b"short").unwrap();
+        w.flush().unwrap();
+        drop(w);
+        assert_eq!(get(&mut c, &a), b"shortger text");
+
+        let mut w = c.writer(&a, WriteHow::Overwrite).unwrap();
         w.write_all(b"short").unwrap();
         w.finish().unwrap();
         assert_eq!(get(&mut c, &a), b"short");
         assert_eq!(c.stat(&a).unwrap().mode, Some(0o751));
+        let missing = c.writer(&root.join(b"b"), WriteHow::Overwrite);
+        assert!(matches!(missing, Err(FsError::NotFound)));
+    }
+
+    #[test]
+    fn length_is_set_only_after_every_write_succeeded() {
+        // Status of WRITE (6) and FSETSTAT (10); how many FSETSTAT there are.
+        for (write, resize, sent) in [(0, 0, 1), (4, 0, 0), (0, 4, 1)] {
+            let (fake, mut c) = Fake::connect(&[], move |kind, id, _| {
+                vec![match kind {
+                    3 => handle(id),
+                    6 => status(id, write),
+                    10 => status(id, resize),
+                    _ => status(id, 0),
+                }]
+            });
+            let mut w = c.writer(&p("f"), WriteHow::Overwrite).unwrap();
+            w.write_all(b"x").unwrap();
+            assert_eq!(w.finish().is_ok(), write + resize == 0);
+            assert_eq!(fake.seen(10).len(), sent);
+            assert_eq!(fake.seen(4).len(), 1);
+            assert_eq!(c.remove(&p("f")), Ok(()));
+        }
     }
 
     #[test]

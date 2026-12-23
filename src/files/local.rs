@@ -123,24 +123,33 @@ fn unlinked_source(from: &Path, to: &Path, unlinked: io::Result<()>) -> Result<(
     }
 }
 
-struct LocalWriter(File);
+struct LocalWriter {
+    file: File,
+    written: u64,
+    /// Whether there may be old contents after the new ones.
+    overwrite: bool,
+}
 
 impl Write for LocalWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        let n = self.file.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.file.flush()
     }
 }
 
 impl FileWriter for LocalWriter {
-    fn finish(self: Box<Self>) -> Result<(), FsError> {
+    fn finish(mut self: Box<Self>) -> Result<(), FsError> {
         // No fsync, as with `cp`: one per file would make a folder of small files
         // crawl. An error that a network filesystem keeps until `close` is lost.
-        let mut file = self.0;
-        file.flush()?;
+        self.file.flush()?;
+        if self.overwrite {
+            self.file.set_len(self.written)?;
+        }
         Ok(())
     }
 }
@@ -288,11 +297,13 @@ impl Fs for LocalFs {
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             }
-            WriteHow::Truncate => {
-                options.create(true).truncate(true);
-            }
+            WriteHow::Overwrite => {}
         }
-        Ok(Box::new(LocalWriter(options.open(to_std(p)?)?)))
+        Ok(Box::new(LocalWriter {
+            file: options.open(to_std(p)?)?,
+            written: 0,
+            overwrite: how == WriteHow::Overwrite,
+        }))
     }
 }
 
@@ -399,15 +410,23 @@ mod tests {
     }
 
     #[test]
-    fn truncate_overwrites_in_place() {
+    fn overwrite_cuts_the_tail_at_the_end() {
         let (_d, root) = setup();
         let a = root.join(b"a");
         put(&a, b"a longer text");
         let mut fs = LocalFs;
-        let mut w = fs.writer(&a, WriteHow::Truncate).unwrap();
+        let mut w = fs.writer(&a, WriteHow::Overwrite).unwrap();
         w.write_all(b"short").unwrap();
+        assert_eq!(get(&a), b"shortger text");
         w.finish().unwrap();
         assert_eq!(get(&a), b"short");
+
+        let mut w = fs.writer(&a, WriteHow::Overwrite).unwrap();
+        w.write_all(b"SH").unwrap();
+        drop(w);
+        assert_eq!(get(&a), b"SHort");
+        let missing = fs.writer(&root.join(b"b"), WriteHow::Overwrite);
+        assert!(matches!(missing, Err(FsError::NotFound)));
     }
 
     #[test]

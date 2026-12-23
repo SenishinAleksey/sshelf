@@ -94,8 +94,11 @@ pub enum WriteHow {
     /// A new file, readable by its owner only; fails with `Exists` if anything,
     /// even a dangling symlink, has the name.
     CreateNew,
-    /// Overwrite the contents, following symlinks.
-    Truncate,
+    /// Write over an existing file from its start, following symlinks. `finish` cuts
+    /// off what is left of the old contents; until then, and if the writer is
+    /// dropped, the length does not shrink. So a file copied onto itself under
+    /// another name survives.
+    Overwrite,
 }
 
 pub trait FileWriter: io::Write {

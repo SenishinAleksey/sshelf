@@ -110,13 +110,17 @@ pub fn copy_file(
             Err(other("the target is a broken link").into())
         }
         Some(Old::BrokenLink) => job.through_temporary(to, Some(None)),
-        Some(Old::File(path, meta)) if how == How::InPlace => job.in_place(&path, &meta),
+        Some(Old::File(path, _)) if how == How::InPlace => job.in_place(&path),
         Some(Old::File(path, meta)) => job.through_temporary(&path, Some(Some(&meta))),
     }
 }
 
 fn other(why: &str) -> FsError {
     FsError::Other(why.into())
+}
+
+fn source_changed() -> FsError {
+    other("the source changed while it was copied")
 }
 
 /// What has the name `p`, or what it leads to if it is a link that works.
@@ -241,22 +245,13 @@ fn owner_in(dst: &mut dyn Fs, folder: &FsPath) -> Result<Option<(u32, u32)>, Cop
     }
 }
 
-/// Waits for the first bytes, so that a source that cannot be read fails here.
-/// They stay in `reader`.
-fn peek(reader: &mut dyn BufRead) -> Result<(), FsError> {
-    while let Err(e) = reader.fill_buf() {
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e.into());
-        }
-    }
-    Ok(())
-}
-
-/// Copies everything, closes the file and returns the number of bytes.
+/// Copies everything, closes the file and returns the number of bytes. Fewer than
+/// `least` are an error, and then the file is not finished.
 fn transfer(
     reader: &mut dyn BufRead,
     mut writer: Box<dyn FileWriter + '_>,
     ctl: &mut Ctl,
+    least: u64,
 ) -> Result<u64, Failure> {
     let mut copied = 0;
     loop {
@@ -274,6 +269,9 @@ fn transfer(
         reader.consume(len);
         copied += len as u64;
         (ctl.progress)(copied);
+    }
+    if copied < least {
+        return Err(Failure::source(source_changed()));
     }
     writer.finish().map_err(Failure::target)?;
     Ok(copied)
@@ -324,7 +322,7 @@ impl Job<'_, '_> {
     /// that the size is unknown.
     fn check_length(&mut self, copied: u64) -> Result<(), FsError> {
         if copied < self.source.size && copied != self.src.stat(self.from)?.size {
-            return Err(other("the source changed while it was copied"));
+            return Err(source_changed());
         }
         Ok(())
     }
@@ -362,9 +360,14 @@ impl Job<'_, '_> {
             Err(e) => return Err(not_created(e, &temp)),
         };
 
-        let copied = transfer(&mut reader, writer, &mut self.ctl);
+        let copied = transfer(&mut reader, writer, &mut self.ctl, 0);
         drop(reader);
-        let mode = old_file.unwrap_or(&self.source).mode.map(|m| m & 0o777);
+        let mode = match old_file {
+            Some(old) => old.mode,
+            // Windows has no permissions to copy, and 0600 would surprise.
+            None => self.source.mode.or(Some(0o644)),
+        };
+        let mode = mode.map(|m| m & 0o777);
         let mtime = self.source.mtime;
         let ready = copied.and_then(|copied| {
             self.check_length(copied).map_err(Failure::source)?;
@@ -377,6 +380,7 @@ impl Job<'_, '_> {
             Err(failure) => return Err(discard(self.dst, &temp, failure)),
         };
 
+        let mut old_removed = false;
         let renamed = if old.is_none() {
             match self.dst.rename_new(&temp, to) {
                 Err(FsError::Exists) => return self.name_taken(to, &temp),
@@ -389,6 +393,7 @@ impl Job<'_, '_> {
                     if let Err(e) = remove_if_there(self.dst, to) {
                         return Err(discard(self.dst, &temp, Failure::target(e)));
                     }
+                    old_removed = true;
                     self.dst.rename_new(&temp, to)
                 }
                 Err(e) => Err(e),
@@ -396,11 +401,12 @@ impl Job<'_, '_> {
         };
         match renamed {
             Ok(()) => Ok(Outcome::Done { warning }),
-            // The temporary may be the only copy at the target by now.
-            Err(error) => Err(CopyError {
+            // Now the temporary is the only copy at the target.
+            Err(error) if old_removed => Err(CopyError {
                 error,
                 leftover: Some(temp),
             }),
+            Err(e) => Err(discard(self.dst, &temp, Failure::target(e))),
         }
     }
 
@@ -420,34 +426,15 @@ impl Job<'_, '_> {
         }
     }
 
-    /// The host may be this very machine. Truncating the target would then destroy
-    /// the only copy.
-    fn refuse_same_file(&mut self, to: &FsPath, old: &Meta) -> Result<(), FsError> {
-        let (a, b) = (self.src.realpath(self.from)?, self.dst.realpath(to)?);
-        // A Windows server says `/C:/dir` for `C:/dir`.
-        let bare = |p: &FsPath| p.0.strip_prefix(b"/").unwrap_or(&p.0).to_vec();
-        if bare(&a) != bare(&b) {
-            return Ok(());
-        }
-        // One file looks different too if it is written to between two looks.
-        let now = self.src.stat(self.from)?;
-        let version = |m: &Meta| (m.size, m.mtime);
-        if version(&now) == version(old) || version(&now) != version(&self.source) {
-            return Err(other("the source and the target may be the same file"));
-        }
-        Ok(())
-    }
-
-    /// Writes over the file `to`. Everything that can fail beforehand comes first.
-    fn in_place(mut self, to: &FsPath, old: &Meta) -> Result<Outcome, CopyError> {
-        self.refuse_same_file(to, old)?;
+    /// Writes over the file `to`. The host may be this very machine and `to` another
+    /// name of the source, so the old contents must never be cut off before the end:
+    /// then the file is only rewritten with its own bytes.
+    fn in_place(mut self, to: &FsPath) -> Result<Outcome, CopyError> {
         let mut reader = BufReader::with_capacity(BLOCK, self.src.reader(self.from)?);
-        peek(&mut reader)?;
-        self.ctl.check()?;
-        let writer = self.dst.writer(to, WriteHow::Truncate)?;
-        let copied = transfer(&mut reader, writer, &mut self.ctl).map_err(|f| f.error)?;
+        let writer = self.dst.writer(to, WriteHow::Overwrite)?;
+        let least = self.source.size;
+        transfer(&mut reader, writer, &mut self.ctl, least).map_err(|f| f.error)?;
         drop(reader);
-        self.check_length(copied)?;
         let warning = match apply_attrs(self.dst, to, None, self.source.mtime) {
             Ok(warning) => warning,
             // The data is already in place.
@@ -842,8 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn in_place_checks_before_it_destroys() {
-        // Unreadable from the start: noticed while the target is still whole.
+    fn in_place_with_an_unreadable_source() {
         let mut s = setup_old();
         s.src.faults().fail_read_after = Some((0, full()));
         assert_eq!(s.copy(How::InPlace), failed(full()));
@@ -851,17 +837,46 @@ mod tests {
     }
 
     #[test]
-    fn in_place_refuses_the_same_file() {
+    fn in_place_leaves_no_tail() {
         let mut s = setup();
-        let link = s.folder.join(b"link");
-        symlink(&s.from, &link);
-        for to in [s.from.clone(), link] {
+        put(&s.to, &[1; 500_000], 0o640);
+        assert_eq!(s.copy(How::InPlace), DONE);
+        s.assert_copied();
+    }
+
+    /// Copies the source onto itself under other names.
+    fn onto_itself(mut s: Setup) {
+        let (hard, soft) = (s.folder.join(b"hard"), s.folder.join(b"soft"));
+        std::fs::hard_link(os(&s.from), os(&hard)).unwrap();
+        symlink(&s.from, &soft);
+        for to in [hard, soft, s.from.clone()] {
             s.to = to;
-            message(s.copy(How::InPlace));
-            assert!(get(&s.from) == s.data);
-            // Through a temporary it is harmless.
-            assert_eq!(s.copy(How::Replace), DONE);
-            assert!(get(&s.from) == s.data);
+            for how in [How::InPlace, How::Replace] {
+                assert_eq!(s.copy(how), DONE);
+                assert!(get(&s.from) == s.data && get(&s.to) == s.data);
+            }
+        }
+    }
+
+    #[test]
+    fn onto_itself_locally() {
+        // Stopping halfway does no harm either.
+        let mut s = setup();
+        s.to = s.folder.join(b"hard");
+        std::fs::hard_link(os(&s.from), os(&s.to)).unwrap();
+        s.dst.faults().fail_write_after = Some((100 * 1024, full()));
+        assert_eq!(s.copy(How::InPlace), failed(full()));
+        assert!(get(&s.from) == s.data);
+        onto_itself(setup());
+    }
+
+    #[test]
+    fn onto_itself_through_a_server() {
+        for upload in [true, false] {
+            let Some(s) = with_server(upload) else {
+                return;
+            };
+            onto_itself(s);
         }
     }
 
@@ -884,19 +899,40 @@ mod tests {
     }
 
     #[test]
-    fn failed_last_step_keeps_the_copy() {
+    fn failed_rename_keeps_old_file() {
         for how in [How::Ask, How::Replace] {
             let mut s = setup_old();
             if how == How::Ask {
                 LocalFs.remove(&s.to).unwrap();
             }
             s.dst.faults().fail_rename = true;
-            let leftover = s.copy(how).unwrap_err().leftover.unwrap();
-            assert!(get(&leftover) == s.data);
-            if how == How::Replace {
-                assert_eq!(get(&s.to), OLD);
+            message(s.copy(how));
+            match how {
+                How::Ask => assert!(s.names().is_empty()),
+                _ => s.assert_untouched(),
             }
         }
+    }
+
+    #[test]
+    fn cancelled_before_the_rename() {
+        let mut s = setup();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        s.dst.faults().cancel_on_finish = Some(cancel.clone());
+        let outcome = s.copy_with(How::Ask, &cancel, |_| {});
+        assert_eq!(outcome, failed(FsError::Cancelled));
+        assert!(s.names().is_empty());
+    }
+
+    #[test]
+    fn unknown_mode() {
+        let mut s = setup();
+        s.src.faults().hide_mode = true;
+        assert_eq!(s.copy(How::Ask), DONE);
+        assert_eq!(mode(&s.to), 0o644);
+        LocalFs.set_attrs(&s.to, Some(0o640), None).unwrap();
+        assert_eq!(s.copy(How::Replace), DONE);
+        assert_eq!(mode(&s.to), 0o640);
     }
 
     #[test]
@@ -994,9 +1030,9 @@ mod tests {
     }
 
     /// Resizes the source to `len` once `at` bytes are copied.
-    fn copy_resizing(s: &mut Setup, at: u64, len: u64) -> Result<Outcome, CopyError> {
+    fn copy_resizing(s: &mut Setup, how: How, at: u64, len: u64) -> Result<Outcome, CopyError> {
         let from = s.from.clone();
-        s.copy_with(How::Replace, &AtomicBool::new(false), |n| {
+        s.copy_with(how, &AtomicBool::new(false), |n| {
             if n == at {
                 let file = std::fs::OpenOptions::new()
                     .write(true)
@@ -1012,16 +1048,28 @@ mod tests {
         let block = BLOCK as u64;
         // What was copied is not the file, neither the old one nor the new one.
         let mut s = setup_old();
-        message(copy_resizing(&mut s, 2 * block, 10));
+        message(copy_resizing(&mut s, How::Replace, 2 * block, 10));
         s.assert_untouched();
         // This is all of the shorter file.
         let mut s = setup_old();
-        assert_eq!(copy_resizing(&mut s, 2 * block, 2 * block), DONE);
+        assert_eq!(
+            copy_resizing(&mut s, How::Replace, 2 * block, 2 * block),
+            DONE
+        );
         assert!(get(&s.to) == s.data[..2 * BLOCK]);
         // A log that is being written to.
-        let mut s = setup_old();
-        assert_eq!(copy_resizing(&mut s, 2 * block, 400_000), DONE);
-        assert_eq!(get(&s.to).len(), 400_000);
+        for how in [How::Replace, How::InPlace] {
+            let mut s = setup_old();
+            assert_eq!(copy_resizing(&mut s, how, 2 * block, 400_000), DONE);
+            assert_eq!(get(&s.to).len(), 400_000);
+        }
+        // In place it is always an error, and the old tail stays.
+        for len in [10, 2 * block] {
+            let mut s = setup();
+            put(&s.to, &[1; 500_000], 0o640);
+            message(copy_resizing(&mut s, How::InPlace, 2 * block, len));
+            assert_eq!(get(&s.to).len(), 500_000);
+        }
     }
 
     #[test]
@@ -1096,6 +1144,14 @@ mod tests {
             LocalFs.remove(&real).unwrap();
             put(&real, OLD, 0o640);
         }
+
+        // A longer file.
+        LocalFs.remove(&real).unwrap();
+        put(&real, &vec![1; s.data.len() + 100_000], 0o640);
+        assert_eq!(s.copy(How::InPlace), DONE);
+        assert!(get(&real) == s.data);
+        LocalFs.remove(&real).unwrap();
+        put(&real, OLD, 0o640);
 
         let cancel = AtomicBool::new(false);
         let outcome = s.copy_with(How::Replace, &cancel, |n| {

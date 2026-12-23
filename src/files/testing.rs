@@ -3,6 +3,7 @@
 use super::fs::{Entry, FileWriter, Fs, FsError, Meta, WriteHow};
 use super::path::FsPath;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What goes wrong in a `FaultyFs`. By default nothing does.
@@ -24,6 +25,10 @@ pub struct Faults {
     pub deny_remove: Option<Vec<u8>>,
     /// `set_attrs` fails with this and changes nothing.
     pub fail_attrs: Option<FsError>,
+    /// Files are reported without permissions, as on Windows.
+    pub hide_mode: bool,
+    /// Set as soon as a writer has finished.
+    pub cancel_on_finish: Option<Arc<AtomicBool>>,
     /// Set by a fault, or by a test to lose the connection right away.
     pub disconnected: bool,
     /// How many calls were made after that.
@@ -69,7 +74,11 @@ impl FaultyFs {
     }
 
     fn disguise(&self, p: &FsPath, mut meta: Meta) -> Meta {
-        let owner = self.faults().owner_override;
+        let faults = self.faults();
+        let owner = faults.owner_override;
+        if faults.hide_mode {
+            meta.mode = None;
+        }
         if owner.is_some() && !p.0.ends_with(b".part") {
             meta.owner = owner;
         }
@@ -130,7 +139,11 @@ impl io::Write for FaultyWriter<'_> {
 
 impl FileWriter for FaultyWriter<'_> {
     fn finish(self: Box<Self>) -> Result<(), FsError> {
-        self.0.finish()
+        self.0.finish()?;
+        if let Some(cancel) = &self.1.faults.lock().unwrap().cancel_on_finish {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
