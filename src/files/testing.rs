@@ -2,6 +2,8 @@
 
 use super::fs::{Entry, FileWriter, Fs, FsError, Meta, WriteHow};
 use super::path::FsPath;
+use super::queue::{Connection, Connector};
+use crate::sftp::session::ConnectError;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -305,5 +307,14 @@ impl Fs for FaultyFs {
         let faults = self.faults.clone();
         let limit = Limit { left, faults };
         Ok(Box::new(FaultyWriter(self.inner.writer(p, how)?, limit)))
+    }
+}
+
+/// Connects the queue with a closure that gets the host.
+pub struct Connect<F>(pub F);
+
+impl<F: FnMut(&str) -> Result<Connection, ConnectError> + Send> Connector for Connect<F> {
+    fn connect(&mut self, host: &str) -> Result<Connection, ConnectError> {
+        (self.0)(host)
     }
 }

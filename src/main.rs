@@ -33,6 +33,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+/// How long the copying may take to stop and to clean up after itself.
+const STOP_COPYING: Duration = Duration::from_secs(5);
+
 /// A friendly TUI for your ~/.ssh/config.
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -111,8 +114,20 @@ fn main() -> Result<()> {
     restore_only_for_this_thread();
     execute!(stdout(), EnableMouseCapture)?;
     let res = run(&mut terminal, &mut app);
+    if app.queue.unfinished(None) > 0 {
+        // The terminal may be gone, but the copying has to be stopped all the same.
+        let _ = terminal.draw(|f| {
+            ui::draw(f, &mut app);
+            files::queue_view::draw_stopping(f, &app.theme);
+        });
+    }
+    let left = app.stop_copying(STOP_COPYING);
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
+    for line in left {
+        // `eprintln` would panic without a terminal, and the connections would stay.
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
     app.sessions.close_all();
     if app.settings.kill_tunnels_on_exit {
         app.tunnels.stop_all();

@@ -1,9 +1,11 @@
 //! Application state and input handling. Drawing lives in `ui.rs`.
 
 use crate::files::fs::FsError;
-use crate::files::manager::{Action, FilesMsg, Manager};
-use crate::files::path::FsPath;
-use crate::files::queue::Connection;
+use crate::files::manager::{Action, FilesMsg, Manager, safe};
+use crate::files::path::{FsPath, display_name};
+use crate::files::queue::{Connection, Item, Queue, SshConnector, State};
+use crate::files::queue_view::target_place;
+use crate::files::queue_window::{self, QueueAction, QueueView};
 use crate::form::{FKey, HostForm, Kind};
 use crate::input::TextArea;
 use crate::keys::{self, Key};
@@ -23,7 +25,7 @@ use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -115,6 +117,7 @@ pub enum Mode {
     Keys(KeysView),
     Import(ImportView),
     Files(Box<Manager>),
+    Queue(Box<QueueView>),
 }
 
 /// A command to run in the foreground with the TUI suspended.
@@ -125,9 +128,17 @@ pub struct External {
     /// the user wants to read).
     pub pause: bool,
     pub session: bool,
-    /// Logs in to this host for the file manager. If that fails, waits for Enter as
-    /// `pause` does.
-    pub login: Option<String>,
+    /// Logs in to a host. If that fails, waits for Enter as `pause` does.
+    pub login: Option<Login>,
+}
+
+/// A login in the terminal that the user asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Login {
+    /// For the file manager on the screen.
+    Manager(String),
+    /// To try again what the queue could not copy.
+    Queue(String),
 }
 
 pub struct App {
@@ -154,6 +165,14 @@ pub struct App {
     rx: Receiver<BgMsg>,
     pub tunnels: Tunnels,
     pub sessions: Sessions,
+    /// Goes on whatever is on the screen.
+    pub queue: Queue,
+    /// The hosts that may have a connection, or a login in progress.
+    connected: BTreeSet<String>,
+    /// Those being logged in to before the queue tries again.
+    queue_logins: HashSet<String>,
+    /// Something was being copied, or asked about, the last time we looked.
+    copying: bool,
     files_tx: Sender<FilesMsg>,
     files_rx: Receiver<FilesMsg>,
     /// The id of the last file manager.
@@ -214,7 +233,11 @@ impl App {
             pool,
             rx,
             tunnels: Tunnels::default(),
+            queue: Queue::new(Box::new(SshConnector(sessions.clone()))),
             sessions,
+            connected: BTreeSet::new(),
+            queue_logins: HashSet::new(),
+            copying: false,
             files_tx,
             files_rx,
             last_manager: 0,
@@ -298,6 +321,7 @@ impl App {
         while let Ok(msg) = self.files_rx.try_recv() {
             self.on_files(msg);
         }
+        self.watch_queue();
         for (host, reason) in self.tunnels.poll() {
             let reason = if reason.is_empty() {
                 tr!(st_exited).to_string()
@@ -640,8 +664,12 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if matches!(self.mode, Mode::Normal | Mode::Search) {
                 self.request_quit();
-            } else if let Mode::Files(m) = std::mem::replace(&mut self.mode, Mode::Normal) {
-                self.close_files(&m);
+                return;
+            }
+            match std::mem::replace(&mut self.mode, Mode::Normal) {
+                Mode::Files(m) => self.close_files(&m),
+                Mode::Queue(v) => self.mode = after_queue(*v),
+                _ => {}
             }
             return;
         }
@@ -671,24 +699,49 @@ impl App {
                     self.log_in(&mut m);
                     Mode::Files(m)
                 }
+                Action::Copy { dir, sources, dest } => {
+                    self.queue.add(&m.host, dir, sources, dest);
+                    self.connected.insert(m.host.clone());
+                    self.copying = true;
+                    Mode::Files(m)
+                }
+                Action::OpenQueue => self.queue_window(Some(m)),
                 Action::Close => {
                     self.close_files(&m);
                     Mode::Normal
                 }
             },
+            Mode::Queue(mut v) => match v.on_key(key, &self.queue) {
+                QueueAction::Stay => Mode::Queue(v),
+                QueueAction::Retry(item) => {
+                    self.retry(&mut v, &item);
+                    Mode::Queue(v)
+                }
+                QueueAction::Close => after_queue(*v),
+            },
         };
     }
 
     fn request_quit(&mut self) {
-        let n = self.tunnels.running();
-        if n > 0 && self.settings.kill_tunnels_on_exit {
-            self.mode = Mode::Confirm(Confirm {
-                message: tr!(confirm_quit, n),
-                action: ConfirmAction::Quit,
-            });
-        } else {
-            self.quit = true;
-        }
+        let copies = self.queue.unfinished(None);
+        // The others are not affected.
+        let tunnels = match self.settings.kill_tunnels_on_exit {
+            true => self.tunnels.running(),
+            false => 0,
+        };
+        let message = match (copies, tunnels) {
+            (0, 0) => {
+                self.quit = true;
+                return;
+            }
+            (0, _) => tr!(confirm_quit, tunnels),
+            (_, 0) => tr!(confirm_quit_copies, copies),
+            _ => tr!(confirm_quit_both, copies, tunnels),
+        };
+        self.mode = Mode::Confirm(Confirm {
+            message,
+            action: ConfirmAction::Quit,
+        });
     }
 
     fn guard_write(&mut self) -> bool {
@@ -900,6 +953,7 @@ impl App {
                     self.open_files(name);
                 }
             }
+            KeyCode::Char('Q') => self.mode = self.queue_window(None),
             KeyCode::Char('X') => {
                 if let Some(name) = self.need_host() {
                     self.mode = Mode::Transfer(Transfer {
@@ -1356,14 +1410,133 @@ impl App {
     }
 
     /// In the background, without questions.
-    fn log_in(&self, m: &mut Manager) {
+    fn log_in(&mut self, m: &mut Manager) {
+        self.connected.insert(m.host.clone());
         let ticket = self.sessions.ticket(&m.host);
         m.log_in(Box::new(move || ticket.ensure()));
     }
 
     fn close_files(&mut self, m: &Manager) {
         self.last_dirs.insert(m.host.clone(), m.dirs());
-        self.sessions.close(&m.host);
+        self.close_unused(None);
+    }
+
+    /// `open` is the host of the file manager, if there is one.
+    fn close_unused(&mut self, open: Option<&str>) {
+        let unfinished =
+            |h: &str| self.queue.unfinished(Some(h)) > 0 || self.queue_logins.contains(h);
+        for host in hosts_to_close(open, &self.connected, unfinished) {
+            self.sessions.close(&host);
+            self.connected.remove(&host);
+        }
+    }
+
+    // ---------------------------------------------------------------- queue
+
+    fn queue_window(&mut self, back: Option<Box<Manager>>) -> Mode {
+        // It may have been about the queue, and would hide the keys.
+        self.status = None;
+        Mode::Queue(Box::new(QueueView::new(back, &self.queue)))
+    }
+
+    /// Called every tick.
+    fn watch_queue(&mut self) {
+        for (host, dir, folder) in self.queue.take_finished_dirs() {
+            if let Some(m) = manager(&mut self.mode) {
+                m.copied_to(&host, dir, &folder);
+            }
+        }
+        let open = manager(&mut self.mode).map(|m| m.host.clone());
+        self.close_unused(open.as_deref());
+
+        let copying = self.queue.unfinished(None) > 0;
+        if self.copying && !copying && !matches!(self.mode, Mode::Queue(_)) {
+            let failed = self.queue.failed();
+            if failed > 0 {
+                self.set_status(tr!(st_not_copied, failed), Level::Error);
+            }
+        }
+        self.copying = copying;
+    }
+
+    /// Starts the item again. If it was the login that failed, first logs in, and then
+    /// starts everything that waits for that.
+    fn retry(&mut self, v: &mut QueueView, item: &Item) {
+        let host = &item.host;
+        self.connected.insert(host.clone());
+        let needs_login = matches!(
+            item.state,
+            State::Failed {
+                needs_login: true,
+                ..
+            }
+        );
+        if !needs_login {
+            self.copying = true;
+            return self.queue.retry(item.id);
+        }
+        v.logins.insert(host.clone());
+        self.set_status(tr!(st_logging_in, shown(host)), Level::Info);
+        if self.queue_logins.insert(host.clone()) {
+            let ticket = self.sessions.ticket(host);
+            let log_in = Box::new(move || ticket.ensure());
+            queue_window::log_in(host.clone(), log_in, self.files_tx.clone());
+        }
+    }
+
+    /// There is a connection to the host again.
+    fn retry_logins(&mut self, host: &str) {
+        self.copying = true;
+        self.status = None;
+        self.queue.retry_logins(host);
+    }
+
+    fn on_queue_login(&mut self, host: String, result: Result<(), ConnectError>) {
+        match result {
+            Ok(()) => self.retry_logins(&host),
+            Err(ConnectError::Failed(why)) => {
+                let text = format!("{}: {}", shown(&host), safe(&why));
+                self.set_status(text, Level::Error);
+            }
+            // Only for the window where the user asked for it, and not while they type
+            // something that ssh would take for the password.
+            Err(ConnectError::NeedsTerminal) => match &self.mode {
+                Mode::Queue(v)
+                    if v.logins.contains(&host) && v.is_plain() && self.pending.is_none() =>
+                {
+                    self.status = None;
+                    self.pending = Some(External {
+                        argv: self.sessions.login_argv(&host),
+                        title: host.clone(),
+                        pause: false,
+                        session: false,
+                        login: Some(Login::Queue(host)),
+                    });
+                    // Until the login has ended.
+                    return;
+                }
+                _ => self.set_status(tr!(st_login_needed, shown(&host)), Level::Warn),
+            },
+        }
+        self.queue_logins.remove(&host);
+    }
+
+    /// Cancels all copying before sshelf exits, and waits for that. Returns what the
+    /// user has to know about files left behind.
+    pub fn stop_copying(&mut self, limit: Duration) -> Vec<String> {
+        let stopped = self.queue.shutdown(limit);
+        let mut left = Vec::new();
+        for item in self.queue.items() {
+            let place = target_place(&item.host, item.dir);
+            for temp in item.leftovers() {
+                left.push(tr!(q_leftover, place, temp.display()));
+            }
+            if !stopped && item.state == State::Copying {
+                let folder = item.to.parent().map(|p| p.display()).unwrap_or_default();
+                left.push(tr!(st_not_stopped, place, folder));
+            }
+        }
+        left
     }
 
     fn on_files(&mut self, msg: FilesMsg) {
@@ -1374,17 +1547,19 @@ impl App {
                 worker,
                 reply,
             } => {
-                if let Mode::Files(m) = &mut self.mode
+                if let Some(m) = self::manager(&mut self.mode)
                     && m.id == manager
                 {
                     m.on_reply(side, worker, reply);
                 }
             }
+            FilesMsg::QueueLogin { host, result } => self.on_queue_login(host, result),
             FilesMsg::Login {
                 manager,
                 host,
                 result,
             } => {
+                let on_screen = matches!(self.mode, Mode::Files(_));
                 let Some(m) = open_manager(&mut self.mode, &host) else {
                     return;
                 };
@@ -1394,13 +1569,18 @@ impl App {
                 match result {
                     Ok(()) => open_channel(&self.sessions, m),
                     Err(ConnectError::Failed(why)) => m.fail(&why),
+                    // Behind the window of the queue, or another program is about to
+                    // take the terminal: the user can ask again.
+                    Err(ConnectError::NeedsTerminal) if !on_screen || self.pending.is_some() => {
+                        m.fail(tr!(fm_login_again));
+                    }
                     Err(ConnectError::NeedsTerminal) => {
                         self.pending = Some(External {
                             argv: self.sessions.login_argv(&host),
                             title: host.clone(),
                             pause: false,
                             session: false,
-                            login: Some(host),
+                            login: Some(Login::Manager(host)),
                         });
                     }
                 }
@@ -1703,12 +1883,21 @@ impl App {
 
     /// Called after an external command returns.
     pub fn after_external(&mut self, ext: &External, ok: bool, code: Option<i32>) {
-        if let Some(host) = &ext.login {
+        if let Some(Login::Manager(host)) = &ext.login {
+            // If it is not there any more, `tick` closes the connection.
             match open_manager(&mut self.mode, host) {
                 // The user has answered the questions: no more of them.
                 Some(m) if ok => open_channel(&self.sessions, m),
                 Some(m) => m.fail(tr!(fm_login_failed)),
-                None => self.sessions.close(host),
+                None => {}
+            }
+        } else if let Some(Login::Queue(host)) = &ext.login {
+            self.queue_logins.remove(host);
+            if ok {
+                self.retry_logins(host);
+            } else {
+                let text = format!("{}: {}", shown(host), tr!(fm_login_failed));
+                self.set_status(text, Level::Error);
             }
         } else if ext.session {
             if code == Some(255) {
@@ -1722,12 +1911,42 @@ impl App {
     }
 }
 
-/// The file manager on the screen, if it is of this host.
-fn open_manager<'a>(mode: &'a mut Mode, host: &str) -> Option<&'a mut Manager> {
+/// The file manager that is open, perhaps behind the window of the queue.
+fn manager(mode: &mut Mode) -> Option<&mut Manager> {
     match mode {
-        Mode::Files(m) if m.host == host => Some(m),
+        Mode::Files(m) => Some(m),
+        Mode::Queue(v) => v.back.as_deref_mut(),
         _ => None,
     }
+}
+
+/// The same, if it is of this host.
+fn open_manager<'a>(mode: &'a mut Mode, host: &str) -> Option<&'a mut Manager> {
+    manager(mode).filter(|m| m.host == host)
+}
+
+/// Where the window of the queue was opened from.
+fn after_queue(v: QueueView) -> Mode {
+    match v.back {
+        Some(m) => Mode::Files(m),
+        None => Mode::Normal,
+    }
+}
+
+/// The hosts whose connections nobody needs. A connection is needed by the file manager
+/// of its host and by everything that is not copied yet, questions included.
+fn hosts_to_close(
+    open_manager: Option<&str>,
+    connected: &BTreeSet<String>,
+    unfinished: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let unused = |h: &&String| open_manager != Some(h.as_str()) && !unfinished(h);
+    connected.iter().filter(unused).cloned().collect()
+}
+
+/// A host as it can be drawn.
+fn shown(host: &str) -> String {
+    display_name(host.as_bytes())
 }
 
 /// Over a connection that is there.
@@ -1897,7 +2116,7 @@ mod tests {
             assert_eq!(link(&b.app), Some(&Remote::Connecting));
             b.wait("the terminal is asked for", |a| a.pending.is_some());
             let ext = b.app.pending.take().unwrap();
-            assert_eq!(ext.login.as_deref(), Some("web-1"));
+            assert_eq!(ext.login, Some(Login::Manager("web-1".into())));
             assert!(ext.argv.ends_with(&["--".into(), "web-1".into()]));
             assert!(!ext.session);
             b.app.after_external(&ext, false, Some(255));
@@ -2023,5 +2242,378 @@ mod tests {
         assert!(matches!(b.app.mode, Mode::Normal));
         // The manager is dropped, which stops the thread.
         assert_eq!(std::sync::Arc::strong_count(&cancel), 1);
+    }
+
+    // ------------------------------------------------------------- the queue
+
+    use crate::files::local::LocalFs;
+    use crate::files::queue::{Answer, Direction, Question};
+    use crate::files::testing::Connect;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn this_machine() -> Connection {
+        Connection {
+            fs: Box::new(LocalFs),
+            kill: None,
+        }
+    }
+
+    /// The file manager of web-1 is open and ready: `here` is on the left and `there`,
+    /// also on this machine, on the right. The queue copies on this machine too.
+    fn copying_bench() -> Bench {
+        let mut b = bench_with("exec sleep 60");
+        b.app.queue = Queue::new(Box::new(Connect(|_: &str| Ok(this_machine()))));
+        let root = b._dir.path().canonicalize().unwrap();
+        for name in ["here", "there"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        for name in ["a", "b", "c"] {
+            std::fs::write(root.join("here").join(name), "new").unwrap();
+        }
+        let dirs = ["here", "there"].map(|n| fs_path(&root.join(n)));
+        b.app.last_dirs.insert("web-1".into(), dirs.into());
+        b.press(KeyCode::Char('x'));
+        b.manager().open_remote(Box::new(|| Ok(this_machine())));
+        b.wait("both folders are listed", |a| {
+            matches!(&a.mode, Mode::Files(m)
+                if m.link == Remote::Ready && !m.local.loading && !m.remote.loading)
+        });
+        b
+    }
+
+    fn fs_path(p: &std::path::Path) -> FsPath {
+        FsPath(p.as_os_str().as_bytes().to_vec())
+    }
+
+    impl Bench {
+        fn there(&self, name: &str) -> PathBuf {
+            self._dir.path().join("there").join(name)
+        }
+
+        fn type_keys(&mut self, keys: &str) {
+            for c in keys.chars() {
+                self.press(KeyCode::Char(c));
+            }
+        }
+
+        fn copied(&mut self) {
+            self.wait("copied", |a| a.queue.unfinished(None) == 0);
+        }
+
+        /// Copies `a`, which is there already, and waits for the question.
+        fn copy_a_taken_name(&mut self) -> u64 {
+            std::fs::write(self.there("a"), "old").unwrap();
+            self.type_keys("jc");
+            self.wait("it asks", |a| {
+                a.queue.progress().is_some_and(|p| p.asking == 1)
+            });
+            self.app.queue.items()[0].id
+        }
+
+        fn window(&mut self) -> &mut QueueView {
+            match &mut self.app.mode {
+                Mode::Queue(v) => v,
+                _ => panic!("no window of the queue"),
+            }
+        }
+
+        fn draw(&mut self) -> String {
+            let backend = ratatui::backend::TestBackend::new(120, 30);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let draw = |f: &mut ratatui::Frame| crate::ui::draw(f, &mut self.app);
+            terminal.draw(draw).unwrap();
+            let cells = terminal.backend().buffer().content();
+            cells.iter().map(|c| c.symbol()).collect()
+        }
+    }
+
+    #[test]
+    fn copy_dest_is_fixed() {
+        let mut b = copying_bench();
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let (closed, waits) = (gate.lock().unwrap(), gate.clone());
+        b.app.queue = Queue::new(Box::new(Connect(move |_: &str| {
+            drop(waits.lock());
+            Ok(this_machine())
+        })));
+        b.type_keys("j  c");
+        // Both panes go elsewhere before anything is copied.
+        b.press(KeyCode::Backspace);
+        b.press(KeyCode::Tab);
+        b.press(KeyCode::Backspace);
+        let root = fs_path(&b._dir.path().canonicalize().unwrap());
+        b.wait(
+            "the folders are left",
+            |a| matches!(&a.mode, Mode::Files(m) if m.dirs() == (root.clone(), root.clone())),
+        );
+        drop(closed);
+        b.copied();
+        for (name, there) in [("a", true), ("b", true), ("c", false)] {
+            assert_eq!(b.there(name).exists(), there, "{name}");
+        }
+    }
+
+    #[test]
+    fn copied_files_appear_even_behind_the_queue() {
+        let mut b = copying_bench();
+        b.manager().remote.cursor = 0;
+        b.type_keys("jjcQ");
+        b.copied();
+        b.wait("the pane is refreshed", |a| match &a.mode {
+            Mode::Queue(v) => v.back.as_ref().unwrap().remote.entries().len() == 1,
+            _ => false,
+        });
+        b.press(KeyCode::Esc);
+        let m = b.manager();
+        assert_eq!((m.local.cursor, m.remote.cursor), (2, 0));
+        assert_eq!(m.remote.entries()[0].name, b"b");
+        assert!(m.local.marks.is_empty());
+    }
+
+    #[test]
+    fn queue_returns_to_origin() {
+        let mut b = copying_bench();
+        let (id, dirs) = (b.manager().id, b.manager().dirs());
+        for close in ["q", "Q"] {
+            b.type_keys("Q");
+            assert!(b.window().back.is_some());
+            b.app.tick();
+            b.type_keys(close);
+            assert_eq!((b.manager().id, b.manager().dirs()), (id, dirs.clone()));
+        }
+        b.type_keys("Q");
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        b.app.on_key(ctrl_c);
+        assert_eq!(b.manager().id, id);
+        b.press(KeyCode::Esc);
+        assert!(matches!(b.app.mode, Mode::Normal));
+        b.type_keys("Q");
+        assert!(b.window().back.is_none());
+        b.press(KeyCode::Esc);
+        assert!(matches!(b.app.mode, Mode::Normal) && !b.app.quit);
+    }
+
+    #[test]
+    fn unneeded_connections() {
+        let connected: BTreeSet<String> = ["a", "b", "c"].map(String::from).into();
+        let close = |open, busy: &[&str]| hosts_to_close(open, &connected, |h| busy.contains(&h));
+        assert_eq!(close(None, &[]), ["a", "b", "c"]);
+        assert_eq!(close(Some("a"), &["b"]), ["c"]);
+        assert_eq!(close(Some("other"), &["a", "b", "c"]), [""; 0]);
+    }
+
+    #[test]
+    fn connection_kept_while_asking() {
+        let mut b = copying_bench();
+        let id = b.copy_a_taken_name();
+        b.type_keys("Q");
+        b.app.tick();
+        assert!(b.app.connected.contains("web-1"));
+        b.press(KeyCode::Esc);
+        b.press(KeyCode::Esc);
+        assert!(matches!(b.app.mode, Mode::Normal));
+        b.app.tick();
+        assert!(b.app.connected.contains("web-1"));
+        assert!(b.draw().contains("answers needed: 1"));
+        b.app.queue.answer(id, Answer::Replace, false);
+        b.copied();
+        b.app.tick();
+        assert!(b.app.connected.is_empty());
+        assert_eq!(std::fs::read_to_string(b.there("a")).unwrap(), "new");
+        assert!(!b.draw().contains("answers needed"));
+        // With a retry it is needed again.
+        assert!(b.app.status.is_none());
+    }
+
+    /// The login of a manager that is closed goes on if the queue needs the host.
+    #[test]
+    fn closing_leaves_the_login_to_the_queue() {
+        let mut b = bench_with("exec sleep 60");
+        b.press(KeyCode::Char('x'));
+        let ticket = b.app.sessions.ticket("web-1");
+        let source = fs_path(&b._dir.path().join("config"));
+        let dest = fs_path(b._dir.path());
+        let sources = vec![(source, false)];
+        b.app.queue.add("web-1", Direction::Upload, sources, dest);
+        b.press(KeyCode::Esc);
+        b.app.tick();
+        assert!(b.app.connected.contains("web-1"));
+        b.app.queue.cancel_all();
+        b.app.tick();
+        assert!(b.app.connected.is_empty());
+        let cancelled = ConnectError::Failed("cancelled".into());
+        assert_eq!(ticket.ensure(), Err(cancelled));
+    }
+
+    /// A queue that needs a login in the terminal until the flag is set, with one item
+    /// that failed because of that.
+    fn needs_login() -> (Bench, Arc<AtomicBool>) {
+        let mut b = bench(REFUSED);
+        let open = Arc::new(AtomicBool::new(false));
+        let is_open = open.clone();
+        b.app.queue = Queue::new(Box::new(Connect(move |_: &str| {
+            match is_open.load(Ordering::SeqCst) {
+                true => Ok(this_machine()),
+                false => Err(ConnectError::NeedsTerminal),
+            }
+        })));
+        std::fs::create_dir(b.there("")).unwrap();
+        for name in ["one", "two"] {
+            let source = b._dir.path().join(name);
+            std::fs::write(&source, "new").unwrap();
+            let sources = vec![(fs_path(&source), false)];
+            let dest = fs_path(&b.there(""));
+            b.app.queue.add("web-1", Direction::Upload, sources, dest);
+        }
+        b.app.copying = true;
+        b.wait("it fails", |a| a.queue.failed() == 2);
+        b.app.tick();
+        (b, open)
+    }
+
+    #[test]
+    fn retry_logs_in_first() {
+        let (mut b, open) = needs_login();
+        assert!(b.draw().contains("Not copied because of errors: 2"));
+        b.type_keys("Q");
+        b.draw();
+        assert!(b.app.pending.is_none());
+        // Pressed twice, and still one login.
+        b.type_keys("rr");
+        assert!(b.app.connected.contains("web-1"));
+        b.wait("the terminal is asked for", |a| a.pending.is_some());
+        let ext = b.app.pending.take().unwrap();
+        assert_eq!(ext.login, Some(Login::Queue("web-1".into())));
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            b.app.tick();
+        }
+        // A second one would ask for the terminal too, or say that it is needed.
+        assert!(b.app.pending.is_none() && b.app.status.is_none());
+        b.app.after_external(&ext, false, Some(255));
+        assert_eq!(b.app.queue.failed(), 2);
+        b.app.tick();
+        assert!(b.app.pending.is_none() && b.app.connected.is_empty());
+
+        b.type_keys("r");
+        b.wait("the terminal is asked for", |a| a.pending.is_some());
+        let ext = b.app.pending.take().unwrap();
+        open.store(true, Ordering::SeqCst);
+        b.app.after_external(&ext, true, Some(0));
+        b.copied();
+        assert!(b.there("one").exists() && b.there("two").exists());
+    }
+
+    /// The user has gone elsewhere, or is typing: the terminal is not taken.
+    #[test]
+    fn late_login_does_not_take_the_terminal() {
+        for leave in ["\x1b", "\x1bQ"] {
+            let (mut b, _) = needs_login();
+            b.type_keys("Q");
+            b.draw();
+            b.type_keys("r");
+            for c in leave.chars() {
+                b.press(match c {
+                    '\x1b' => KeyCode::Esc,
+                    c => KeyCode::Char(c),
+                });
+            }
+            b.wait("it is told", |a| {
+                let text = a.status.as_ref().map(|s| &s.0);
+                text.is_some_and(|t| t.contains("a login in the terminal is needed"))
+            });
+            assert!(b.app.pending.is_none(), "{leave:?}");
+            assert_eq!(b.app.queue.failed(), 2);
+            b.app.tick();
+            assert!(b.app.connected.is_empty());
+        }
+    }
+
+    #[test]
+    fn manager_behind_the_queue_does_not_take_the_terminal() {
+        let mut b = bench(REFUSED);
+        b.type_keys("xQ");
+        b.wait("the login fails", |a| match &a.mode {
+            Mode::Queue(v) => matches!(v.back.as_ref().unwrap().link, Remote::Failed(_)),
+            _ => false,
+        });
+        assert!(b.app.pending.is_none());
+        b.press(KeyCode::Esc);
+        b.type_keys("R");
+        b.wait("the terminal is asked for", |a| a.pending.is_some());
+    }
+
+    #[test]
+    fn quit_asks_with_unfinished_queue() {
+        for kill_tunnels in [true, false] {
+            let mut b = copying_bench();
+            b.app.settings.kill_tunnels_on_exit = kill_tunnels;
+            b.copy_a_taken_name();
+            b.press(KeyCode::Esc);
+            let message = |b: &Bench| match &b.app.mode {
+                Mode::Confirm(c) => c.message.clone(),
+                _ => panic!("nothing is asked"),
+            };
+            b.type_keys("q");
+            assert!(message(&b).contains("Unfinished copies: 1"));
+            assert!(b.draw().contains("Unfinished copies: 1. Quit"));
+            // As with any other window.
+            let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            b.app.on_key(ctrl_c);
+            assert!(!b.app.quit && matches!(b.app.mode, Mode::Normal));
+            // A tunnel that runs: named only if it would be stopped.
+            let started = b.app.tunnels.start("sleep", None, "60", &[]);
+            assert!(started.is_ok());
+            b.type_keys("q");
+            assert_eq!(message(&b).contains("Tunnels running"), kill_tunnels);
+            assert!(message(&b).contains("Unfinished copies: 1"));
+            b.type_keys("n");
+            assert!(!b.app.quit);
+            b.type_keys("qy");
+            assert!(b.app.quit);
+            assert!(b.app.stop_copying(Duration::from_secs(5)).is_empty());
+            assert_eq!(std::fs::read_to_string(b.there("a")).unwrap(), "old");
+            b.app.tunnels.stop_all();
+        }
+        let mut b = bench("Connection refused");
+        b.type_keys("q");
+        assert!(b.app.quit);
+    }
+
+    /// `R` after the loss of the pane's connection.
+    #[test]
+    fn reconnecting_leaves_the_queue_alone() {
+        let mut b = copying_bench();
+        let id = b.copy_a_taken_name();
+        b.manager().fail("connection lost");
+        b.type_keys("R");
+        assert_eq!(link(&b.app), Some(&Remote::Connecting));
+        b.app.tick();
+        let item = b.app.queue.item(id).unwrap();
+        assert!(matches!(item.state, State::Asking(Question::Exists { .. })));
+        assert!(b.app.connected.contains("web-1"));
+    }
+
+    #[test]
+    fn progress_is_on_every_screen() {
+        let mut b = copying_bench();
+        b.copy_a_taken_name();
+        assert!(b.draw().contains("waiting for an answer: 1 — Q"));
+        b.type_keys("Q");
+        let screen = b.draw();
+        assert!(screen.contains("needs an answer"), "{screen}");
+        b.press(KeyCode::Esc);
+        b.type_keys("?");
+        let screen = b.draw();
+        for text in ["copy to the folder", "queue: progress"] {
+            assert!(screen.contains(text), "{text} in {screen}");
+        }
+        b.press(KeyCode::Esc);
+        b.press(KeyCode::Esc);
+        assert!(b.draw().contains("Q queue"));
+        b.type_keys("?");
+        assert!(b.draw().contains("queue of copies"));
     }
 }

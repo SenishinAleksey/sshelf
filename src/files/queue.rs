@@ -108,6 +108,34 @@ pub struct Item {
     pub leftover: Option<FsPath>,
 }
 
+impl Item {
+    /// Whether one of the two is a folder, so that the target cannot be replaced.
+    pub fn is_mixed_with(&self, target: &Meta) -> bool {
+        self.is_dir || target.kind == Kind::Dir
+    }
+
+    /// The temporary files that are, or may be, still there.
+    pub fn leftovers(&self) -> impl Iterator<Item = &FsPath> {
+        let last = match &self.state {
+            State::Failed { leftover, .. } => leftover.as_ref(),
+            _ => None,
+        };
+        let older = self.leftover.as_ref().filter(|p| Some(*p) != last);
+        last.into_iter().chain(older)
+    }
+}
+
+/// The part of the list that a window shows.
+pub struct Page {
+    pub items: Vec<Item>,
+    /// The number of the first of them in the list.
+    pub offset: usize,
+    /// The number of the selected one in the list.
+    pub row: usize,
+    /// How many there are in all.
+    pub total: usize,
+}
+
 /// Of everything that is being copied, without what waits for an answer.
 #[derive(Clone, Debug)]
 pub struct Progress {
@@ -206,7 +234,7 @@ impl Slot {
     fn class(&self, q: &Question) -> Class {
         match q {
             Question::InPlace(_) => Class::InPlace,
-            Question::Exists { target, .. } => match self.item.is_dir || target.kind == Kind::Dir {
+            Question::Exists { target, .. } => match self.item.is_mixed_with(target) {
                 true => Class::Mixed,
                 false => Class::File,
             },
@@ -714,7 +742,7 @@ impl Items {
             return;
         }
         let (message, needs_login) = match e {
-            ConnectError::NeedsTerminal => ("the host needs a login in the terminal".into(), true),
+            ConnectError::NeedsTerminal => (tr!(cp_needs_login).into(), true),
             ConnectError::Failed(why) => (why, false),
         };
         self.fail_waiting(&job.host, &message, needs_login);
@@ -809,6 +837,24 @@ impl Items {
         }
     }
 
+    /// Everything of the host that has been waiting for a login.
+    fn retry_logins(&mut self, host: &str) {
+        let waits = |s: &Slot| {
+            let failed = matches!(
+                s.item.state,
+                State::Failed {
+                    needs_login: true,
+                    ..
+                }
+            );
+            failed && s.item.host == host
+        };
+        let slots = self.slots.iter().filter(|(_, s)| waits(s));
+        for id in slots.map(|(id, _)| *id).collect::<Vec<_>>() {
+            self.retry(id);
+        }
+    }
+
     fn clear_finished(&mut self) {
         self.slots.retain(|_, s| !s.item.state.ended());
         self.order.retain(|id| self.slots.contains_key(id));
@@ -820,6 +866,28 @@ impl Items {
         let ids = self.order.iter().skip(offset).take(count);
         let slots = ids.filter_map(|id| self.slots.get(id));
         (slots.map(|s| s.item.clone()).collect(), self.order.len())
+    }
+
+    /// The number of the item in the list.
+    fn row_of(&self, id: u64) -> Option<usize> {
+        let key = &self.slots.get(&id)?.key;
+        let before = |id: &u64| self.slots.get(id).is_some_and(|s| s.key < *key);
+        Some(self.order.partition_point(before))
+    }
+
+    fn page_with(&self, id: Option<u64>, row: usize, offset: usize, height: usize) -> Page {
+        let total = self.order.len();
+        let row = id.and_then(|id| self.row_of(id)).unwrap_or(row);
+        let row = row.min(total.saturating_sub(1));
+        let first = (row + 1).saturating_sub(height);
+        let last = row.min(total.saturating_sub(height));
+        let offset = offset.clamp(first.min(last), last);
+        Page {
+            items: self.page(offset, height).0,
+            offset,
+            row,
+            total,
+        }
     }
 
     fn progress(&self, now: Instant) -> Option<Progress> {
@@ -995,6 +1063,38 @@ impl Queue {
         self.shared.lock().page(offset, count)
     }
 
+    /// `height` items, the one with this `id` among them, or if it is gone, the one in
+    /// this `row`. Starts at `offset` if that is possible.
+    pub fn page_with(&self, id: Option<u64>, row: usize, offset: usize, height: usize) -> Page {
+        self.shared.lock().page_with(id, row, offset, height)
+    }
+
+    pub fn item(&self, id: u64) -> Option<Item> {
+        let st = self.shared.lock();
+        st.slots.get(&id).map(|s| s.item.clone())
+    }
+
+    /// The first item that waits for an answer, or else the one being copied, or the
+    /// first that has failed.
+    pub fn most_urgent(&self) -> Option<u64> {
+        let st = self.shared.lock();
+        let asking = st.asking.first_key_value().map(|(_, id)| *id);
+        let failed = |id: &&u64| {
+            let state = st.slots.get(id).map(|s| &s.item.state);
+            matches!(state, Some(State::Failed { .. }))
+        };
+        asking
+            .or_else(|| st.current.as_ref().map(|c| c.id))
+            .or_else(|| st.order.iter().find(failed).copied())
+    }
+
+    /// How many have failed and were not started again.
+    pub fn failed(&self) -> usize {
+        let st = self.shared.lock();
+        let failed = |s: &&Slot| matches!(s.item.state, State::Failed { .. });
+        st.slots.values().filter(failed).count()
+    }
+
     /// `None` if there is nothing to copy and nothing to answer.
     pub fn progress(&self) -> Option<Progress> {
         self.shared.lock().progress(Instant::now())
@@ -1031,6 +1131,11 @@ impl Queue {
     /// Starts again what has failed or was cancelled.
     pub fn retry(&self, id: u64) {
         self.change(|st| st.retry(id));
+    }
+
+    /// Starts again everything that failed because the host needs a login.
+    pub fn retry_logins(&self, host: &str) {
+        self.change(|st| st.retry_logins(host));
     }
 
     /// Removes everything that is not `unfinished`, failures included.
@@ -1117,7 +1222,7 @@ impl Worker {
                     let worked = catch_unwind(AssertUnwindSafe(|| self.work(&job)));
                     if let Err(panic) = worked {
                         // Its connection is gone: `work` had taken it.
-                        let why = format!("internal error: {}", panic_text(&*panic));
+                        let why = tr!(cp_internal, panic_text(&*panic));
                         let failure = FsError::Other(why).into();
                         self.shared.finish(job.attempt, Err(failure));
                     }
@@ -1225,13 +1330,13 @@ impl Job {
 }
 
 fn no_free_name() -> FsError {
-    FsError::Other("every name is taken".into())
+    FsError::Other(tr!(cp_no_free_name).into())
 }
 
 /// Makes sure that the target folder exists and lists the source.
 fn list(job: &Job, src: &mut dyn Fs, dst: &mut dyn Fs) -> Result<Ended, FsError> {
     if job.depth > MAX_DEPTH {
-        return Err(FsError::Other("folders are nested too deep".into()));
+        return Err(FsError::Other(tr!(cp_too_deep).into()));
     }
     // Only a link that was chosen itself is followed.
     let source = match job.depth {
@@ -1239,7 +1344,7 @@ fn list(job: &Job, src: &mut dyn Fs, dst: &mut dyn Fs) -> Result<Ended, FsError>
         _ => src.lstat(&job.from)?,
     };
     if source.kind != Kind::Dir {
-        return Err(FsError::Other("the source is not a folder".into()));
+        return Err(FsError::Other(tr!(cp_not_a_folder).into()));
     }
     for to in job.names() {
         job.check()?;
@@ -1291,7 +1396,7 @@ fn panic_text(panic: &(dyn Any + Send)) -> &str {
 mod tests {
     use super::*;
     use crate::files::fs::{Entry, FileWriter, WriteHow};
-    use crate::files::testing::{Faults, FaultyFs};
+    use crate::files::testing::{Connect, Faults, FaultyFs};
     use std::ffi::OsStr;
     use std::io::{self, Read};
     use std::os::unix::ffi::OsStrExt;
@@ -1368,14 +1473,6 @@ mod tests {
     impl Drop for Opens {
         fn drop(&mut self) {
             self.0.open();
-        }
-    }
-
-    struct Connect<F>(F);
-
-    impl<F: FnMut(&str) -> Result<Connection, ConnectError> + Send> Connector for Connect<F> {
-        fn connect(&mut self, host: &str) -> Result<Connection, ConnectError> {
-            (self.0)(host)
         }
     }
 
@@ -2601,5 +2698,49 @@ mod tests {
         assert!(shared.lock().page(COUNT, 50).0.is_empty());
         // Milliseconds per file would mean that something looks at all of them.
         assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn page_follows_the_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = FsPath(dir.path().as_os_str().as_bytes().to_vec());
+        let (from, to) = (root.join(b"from"), root.join(b"to"));
+        for folder in [&from, &from.join(b"big"), &to] {
+            mkdir(folder);
+        }
+        for i in 0..20 {
+            put(&from.join(b"big").join(format!("{i:02}").as_bytes()), b"x");
+        }
+        put(&from.join(b"last"), b"x");
+        let gate = Arc::new(Gate::default());
+        let _opens = Opens(gate.clone());
+        let pass = gate.clone();
+        let queue = queue(move |_| {
+            pass.pass();
+            plain(LocalFs)
+        });
+        let sources = vec![(from.join(b"big"), true), (from.join(b"last"), false)];
+        queue.add("web-1", Direction::Upload, sources, to);
+        let page = queue.page_with(None, 1, 0, 5);
+        assert_eq!((page.total, page.row, page.offset), (2, 1, 0));
+        let [folder, last] = [0, 1].map(|i| page.items[i].id);
+        gate.open();
+        eventually("copied", || queue.unfinished(None) == 0);
+        let page = queue.page_with(Some(last), 1, 0, 5);
+        assert_eq!((page.total, page.row, page.offset), (21, 20, 16));
+        assert_eq!(page.items[4].id, last);
+        // The folder has given way to its contents.
+        let page = queue.page_with(Some(folder), 0, 16, 5);
+        assert_eq!((page.row, page.offset), (0, 0));
+        assert_eq!(page.items[0].from, from.join(b"big").join(b"00"));
+        assert!(queue.item(folder).is_none());
+        for (row, offset, height) in [(99, 99, 5), (0, 0, 0), (3, 0, 1), (5, 0, 100)] {
+            let page = queue.page_with(None, row, offset, height);
+            assert!(page.row < 21 && page.offset <= page.row);
+            assert!(height == 0 || page.row < page.offset + height);
+        }
+        queue.clear_finished();
+        let page = queue.page_with(Some(last), 20, 16, 5);
+        assert_eq!((page.total, page.row, page.offset), (0, 0, 0));
     }
 }

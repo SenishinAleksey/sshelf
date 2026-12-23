@@ -13,8 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Bytes between two looks at `Ctl::cancel`.
 const BLOCK: usize = 32 * 1024;
 
-const SPECIAL_BITS_REMOVED: &str = "special permission bits (setuid, setgid, sticky) were removed";
-
 /// What to do if the target exists. With the version that the user agreed to lose,
 /// anything else at the target makes the outcome `Exists`; `None` is any version.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +89,7 @@ pub fn copy_file(
     let source = src.stat(from)?;
     // Opening a named pipe would block forever.
     if source.kind != Kind::File {
-        return Err(other("the source is not a regular file").into());
+        return Err(other(tr!(cp_not_a_file)).into());
     }
     let (ask, in_place, seen) = match how {
         How::Ask => (true, false, None),
@@ -116,7 +114,7 @@ pub fn copy_file(
     };
     match old {
         None => job.through_temporary(to, None),
-        Some(Old::BrokenLink) if in_place => Err(other("the target is a broken link").into()),
+        Some(Old::BrokenLink) if in_place => Err(other(tr!(cp_target_broken)).into()),
         Some(Old::BrokenLink) => job.through_temporary(to, Some(None)),
         Some(Old::File(path, _)) if in_place => job.in_place(&path),
         Some(Old::File(path, meta)) => job.through_temporary(&path, Some(Some(&meta))),
@@ -134,7 +132,7 @@ fn other(why: &str) -> FsError {
 }
 
 fn source_changed() -> FsError {
-    other("the source changed while it was copied")
+    other(tr!(cp_source_changed))
 }
 
 /// What has the name `p`, or what it leads to if it is a link that works.
@@ -177,9 +175,9 @@ fn resolve(fs: &mut dyn Fs, to: &FsPath) -> Result<Old, FsError> {
     match meta.kind {
         Kind::File => Ok(Old::File(path, meta)),
         // Some servers only tidy up the text of the path.
-        Kind::Symlink => Err(other("cannot tell where the target link leads")),
+        Kind::Symlink => Err(other(tr!(cp_target_link))),
         // Replacing `/dev/null` would break the whole system.
-        Kind::Dir | Kind::Other => Err(other("the target is not a regular file")),
+        Kind::Dir | Kind::Other => Err(other(tr!(cp_target_not_a_file))),
     }
 }
 
@@ -308,17 +306,17 @@ fn apply_attrs(
     }
     let mut warnings = Vec::new();
     // The time first: the new mode may forbid opening the file.
-    for (what, mode, mtime) in [
-        ("modification time", None, mtime),
-        ("permissions", mode, None),
-    ] {
+    for (mode, mtime) in [(None, mtime), (mode, None)] {
         if mode.is_none() && mtime.is_none() {
             continue;
         }
         match fs.set_attrs(p, mode, mtime) {
             Ok(()) => {}
             Err(e @ FsError::Disconnected(_)) => return Err(e),
-            Err(e) => warnings.push(format!("{what} not set: {e}")),
+            Err(e) => warnings.push(match mode {
+                None => tr!(cp_time_not_set, e),
+                Some(_) => tr!(cp_mode_not_set, e),
+            }),
         }
     }
     Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
@@ -393,7 +391,7 @@ impl Job<'_, '_> {
             self.check_length(copied).map_err(Failure::source)?;
             let warning = apply_attrs(self.dst, &temp, mode, mtime).map_err(Failure::target)?;
             self.ctl.check().map_err(Failure::source)?;
-            let special = special.then(|| SPECIAL_BITS_REMOVED.to_string());
+            let special = special.then(|| tr!(cp_special_bits).to_string());
             let warnings: Vec<String> = warning.into_iter().chain(special).collect();
             Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
         });
@@ -484,7 +482,7 @@ impl Job<'_, '_> {
         let warning = match apply_attrs(self.dst, to, None, self.source.mtime) {
             Ok(warning) => warning,
             // The data is already in place.
-            Err(e) => Some(format!("modification time not set: {e}")),
+            Err(e) => Some(tr!(cp_time_not_set, e)),
         };
         Ok(Outcome::Done { warning })
     }
@@ -704,7 +702,7 @@ mod tests {
                 .set_attrs(&s.to, Some(special | 0o750), None)
                 .unwrap();
             let text = warning(s.copy(How::Replace(None)));
-            assert_eq!(text, SPECIAL_BITS_REMOVED);
+            assert_eq!(text, tr!(cp_special_bits));
             s.assert_copied();
             assert_eq!(mode(&s.to), 0o750);
         }
@@ -714,7 +712,7 @@ mod tests {
         s.dst.faults().fail_attrs = Some(FsError::Denied);
         let text = warning(s.copy(How::Replace(None)));
         assert!(text.starts_with("modification time not set"));
-        assert!(text.ends_with(&format!("; {SPECIAL_BITS_REMOVED}")));
+        assert!(text.ends_with(&format!("; {}", tr!(cp_special_bits))));
     }
 
     #[test]

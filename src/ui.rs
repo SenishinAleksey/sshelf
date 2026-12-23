@@ -2,7 +2,8 @@
 //! the list area and scroll offset are recorded for mouse hit-testing.
 
 use crate::app::{App, Level, Mode, Row, Transfer};
-use crate::files::view::draw_manager;
+use crate::files::queue_view::{draw_queue, is_idle, percent};
+use crate::files::view::{draw_manager, wrap};
 use crate::form::{HostForm, Kind};
 use crate::i18n::{Noun, count};
 use crate::meta::ago;
@@ -18,8 +19,18 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Para
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let t = app.theme.clone();
-    if let Mode::Files(m) = &mut app.mode {
-        draw_manager(f, m, &t);
+    let whole_screen = match &mut app.mode {
+        Mode::Files(m) => {
+            draw_manager(f, m, app.queue.progress().as_ref(), &t);
+            true
+        }
+        Mode::Queue(v) => {
+            draw_queue(f, v, &app.queue, &t);
+            true
+        }
+        _ => false,
+    };
+    if whole_screen {
         if app.status.is_some() {
             let bottom = f.area().rows().next_back().unwrap_or_default();
             f.render_widget(Clear, bottom);
@@ -79,22 +90,32 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             f.render_widget(Paragraph::new(Span::styled(p.hint.as_str(), t.dim())), hint);
         }
         Mode::Confirm(c) => {
-            let area = centered(f.area(), (util::width(&c.message) as u16 + 8).max(40), 5);
+            let width = (util::width(&c.message) as u16 + 8).max(40);
+            let room = width
+                .min(f.area().width.saturating_sub(2))
+                .saturating_sub(2);
+            let message = wrap(&c.message, room.max(1).into());
+            let area = centered(f.area(), width, message.len() as u16 + 4);
             f.render_widget(Clear, area);
             let block = modal_block(&t, tr!(confirm_title)).border_style(Style::new().fg(t.warn));
             let inner = block.inner(area);
             f.render_widget(block, area);
             f.render_widget(
-                Paragraph::new(vec![
-                    Line::raw(c.message.as_str()),
-                    Line::raw(""),
-                    Line::from(vec![
-                        Span::styled("y", t.key()),
-                        Span::raw(tr!(yes)),
-                        Span::styled("n", t.key()),
-                        Span::raw(tr!(no)),
-                    ]),
-                ]),
+                Paragraph::new(
+                    message
+                        .into_iter()
+                        .map(Line::raw)
+                        .chain([
+                            Line::raw(""),
+                            Line::from(vec![
+                                Span::styled("y", t.key()),
+                                Span::raw(tr!(yes)),
+                                Span::styled("n", t.key()),
+                                Span::raw(tr!(no)),
+                            ]),
+                        ])
+                        .collect::<Vec<_>>(),
+                ),
                 inner,
             );
         }
@@ -146,8 +167,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 .collect();
             draw_menu(f, &t, tr!(import_title), items, v.sel, 70, 20);
         }
-        // The manager takes the whole screen, see above.
-        Mode::Normal | Mode::Search | Mode::Files(_) => {}
+        // These two take the whole screen, see above.
+        Mode::Files(_) | Mode::Queue(_) => {}
+        Mode::Normal | Mode::Search => {}
     }
     app.mode = mode;
 }
@@ -182,6 +204,19 @@ fn draw_top(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
         ));
     }
     let mut right = Vec::new();
+    if let Some(p) = app.queue.progress() {
+        if !is_idle(&p) {
+            let mut text = format!("↑↓ {}%", percent(&p));
+            if p.waiting > 0 {
+                text += &format!(" · {}", p.waiting);
+            }
+            right.push(Span::styled(text + "  ", t.accent()));
+        }
+        if p.asking > 0 {
+            let text = format!("{}  ", tr!(top_asking, p.asking));
+            right.push(Span::styled(text, Style::new().fg(t.warn)));
+        }
+    }
     let n = app.tunnels.running();
     if n > 0 {
         right.push(Span::styled(
@@ -621,6 +656,7 @@ fn draw_bottom(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
                 ("m", tr!(h_group)),
                 ("f", tr!(h_tunnel)),
                 ("x", tr!(h_files)),
+                ("Q", tr!(h_queue)),
                 ("K", tr!(h_keys)),
                 ("?", tr!(h_help)),
                 ("q", tr!(h_quit)),
@@ -969,7 +1005,7 @@ fn draw_tunnels(f: &mut Frame, app: &App, t: &Theme, sel: usize, log: bool) {
     draw_menu(f, t, tr!(tunnels_title), items, sel, 110, 16);
 }
 
-fn fmt_dur(s: u64) -> String {
+pub(crate) fn fmt_dur(s: u64) -> String {
     if s < 60 {
         tr!(dur_s, s)
     } else if s < 3600 {
@@ -1024,6 +1060,7 @@ fn draw_help(f: &mut Frame, t: &Theme) {
                 ("F", tr!(hk_tunnels)),
                 ("x", tr!(hk_files)),
                 ("X", "scp / sftp / sshfs"),
+                ("Q", tr!(hk_queue)),
                 ("K", tr!(hk_keys)),
                 ("q", tr!(hk_quit)),
             ],

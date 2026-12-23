@@ -74,6 +74,7 @@ pub fn is_folder(e: &Entry) -> bool {
 
 impl Pane {
     /// ".." first unless in a root, then folders, then the rest.
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<RowRef<'_>> {
         (0..self.len()).filter_map(|i| self.row(i)).collect()
     }

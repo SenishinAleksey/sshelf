@@ -5,7 +5,8 @@ use super::fs::{FsError, Kind};
 use super::local::LocalFs;
 use super::pane::{Pane, Problem, RowRef, SortBy, is_folder};
 use super::path::{FsPath, display_name, valid_local_name, valid_name};
-use super::queue::Connection;
+use super::queue::{Connection, Direction};
+use super::reading::{Reading, TIME_TO_READ};
 use super::worker::{Cmd, Reply, Worker};
 use crate::i18n::{Noun, count as counted};
 use crate::input::TextArea;
@@ -38,6 +39,11 @@ pub enum FilesMsg {
     },
     Login {
         manager: u64,
+        host: String,
+        result: Result<(), ConnectError>,
+    },
+    /// Asked for by the queue, see `queue_window::log_in`.
+    QueueLogin {
         host: String,
         result: Result<(), ConnectError>,
     },
@@ -176,12 +182,19 @@ pub fn chosen_name((path, is_folder): &(FsPath, bool)) -> String {
 }
 
 /// What a key asks `App` to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Stay,
     Close,
     /// Log in again.
     Reconnect,
+    /// As `Queue::add` takes it.
+    Copy {
+        dir: Direction,
+        sources: Vec<(FsPath, bool)>,
+        dest: FsPath,
+    },
+    OpenQueue,
 }
 
 pub type Open = Box<dyn FnOnce() -> Result<Connection, FsError> + Send>;
@@ -189,13 +202,7 @@ pub type LogIn = Box<dyn FnOnce() -> Result<(), ConnectError> + Send>;
 
 /// How long a listing may take before the user is offered to start anew.
 const PATIENCE: Duration = Duration::from_secs(3);
-/// How long the question must have been on the screen before `y` counts, and how long
-/// Esc and Enter are ignored after what they could have been meant for has ended.
-const TIME_TO_READ: Duration = Duration::from_millis(500);
-/// And how long there must have been no other `y`. More than keyboards wait before a
-/// key that is held down repeats, which is often more than half a second.
-const HELD: Duration = Duration::from_secs(1);
-const CRASHED: &str = "internal error";
+pub(super) const CRASHED: &str = "internal error";
 
 pub struct Manager {
     pub id: u64,
@@ -213,11 +220,10 @@ pub struct Manager {
     last_click: Option<(Instant, Side, usize)>,
     /// The number of the last request, see `Feed`.
     last_request: u64,
-    /// Since when the question can be read; `None` if it cannot.
-    readable: Option<Instant>,
-    /// The last press of `y`, whatever it was for.
-    last_y: Option<Instant>,
-    /// When counting or deleting ended, or the last key ignored because of that.
+    /// Of the question about deleting, which `y` answers.
+    pub reading: Reading,
+    /// When counting or deleting ended, or the last key ignored because of that. Esc
+    /// and Enter that come soon after it could have been meant for that.
     ended: Option<Instant>,
 }
 
@@ -270,13 +276,13 @@ pub fn safe(text: &str) -> String {
 
 /// Sends what a background thread has to say, and should the thread panic, the
 /// message for that: otherwise the screen would wait for ever.
-struct Reporter {
-    out: Sender<FilesMsg>,
-    crashed: Option<FilesMsg>,
+pub(super) struct Reporter {
+    pub out: Sender<FilesMsg>,
+    pub crashed: Option<FilesMsg>,
 }
 
 impl Reporter {
-    fn send(&self, msg: FilesMsg) {
+    pub fn send(&self, msg: FilesMsg) {
         // Nobody listens when sshelf is about to exit.
         let _ = self.out.send(msg);
     }
@@ -310,8 +316,7 @@ impl Manager {
             out,
             last_click: None,
             last_request: 0,
-            readable: None,
-            last_y: None,
+            reading: Reading::default(),
             ended: None,
         }
     }
@@ -628,7 +633,7 @@ impl Manager {
                 self.dialog = Dialog::Rename { from, edit };
             }
             (Dialog::Counting { chosen, .. }, Reply::Counted(count)) => {
-                self.readable = None;
+                self.reading.start_over();
                 self.dialog = Dialog::ConfirmDelete { chosen, count };
             }
             (
@@ -884,36 +889,91 @@ impl Manager {
         )
     }
 
-    /// The view tells after every frame whether the question is on the screen with
-    /// all that matters.
-    pub fn question_drawn(&mut self, whole: bool) {
-        self.readable = match whole {
-            true => self.readable.or_else(|| Some(Instant::now())),
-            false => None,
-        };
-    }
-
-    /// Whether the user has had the time to read the question, and is not just holding
-    /// `y` down.
-    pub fn takes_yes(&self) -> bool {
-        self.readable.is_some_and(|t| t.elapsed() >= TIME_TO_READ)
-            && self.last_y.is_none_or(|t| t.elapsed() >= HELD)
-    }
-
     /// For tests: as if this long had passed since everything so far.
     #[cfg(test)]
     pub fn pass_time(&mut self, time: Duration) {
-        for t in [&mut self.readable, &mut self.last_y, &mut self.ended] {
-            *t = t.and_then(|t| t.checked_sub(time));
+        self.reading.pass_time(time);
+        self.ended = self.ended.and_then(|t| t.checked_sub(time));
+    }
+
+    // ---------------------------------------------------------------- copying
+
+    /// What is marked or under the cursor, to the folder that the other pane shows now.
+    fn copy(&mut self) -> Action {
+        let (dir, dest) = match self.active {
+            Side::Local => (Direction::Upload, &self.remote.path),
+            Side::Remote => (Direction::Download, &self.local.path),
+        };
+        if self.link != Remote::Ready {
+            self.notice = Some(tr!(fm_copy_no_link).into());
+            return Action::Stay;
         }
+        // It has not shown a folder yet.
+        if dest.0.is_empty() {
+            return Action::Stay;
+        }
+        let dest = dest.clone();
+        let pane = self.side(self.active).0;
+        let hidden = pane.hidden_marks();
+        let (mut names, mut sources, mut others) = (Vec::new(), Vec::new(), Vec::new());
+        for e in pane.targets() {
+            let kind = match e.meta.kind {
+                Kind::Symlink => e.target,
+                kind => Some(kind),
+            };
+            match kind {
+                // A link to a folder that was chosen itself is copied as a folder.
+                Some(Kind::Dir | Kind::File) => {
+                    names.push(e.name.clone());
+                    sources.push((pane.path.join(&e.name), is_folder(e)));
+                }
+                Some(Kind::Symlink | Kind::Other) | None => others.push(display_name(&e.name)),
+            }
+        }
+        let mut notices = Vec::new();
+        match &others[..] {
+            [] => {}
+            [one] => notices.push(tr!(fm_copy_not_a_file, one)),
+            several => notices.push(tr!(fm_copy_not_a_file, several.len())),
+        }
+        if hidden > 0 {
+            notices.push(match sources.is_empty() && others.is_empty() {
+                true => tr!(fm_copy_all_hidden, hidden),
+                false => tr!(fm_copy_hidden, hidden),
+            });
+        }
+        self.notice = (!notices.is_empty()).then(|| notices.join(" · "));
+        if sources.is_empty() {
+            return Action::Stay;
+        }
+        // The marks of what is not copied stay.
+        let marks = &mut self.pane().marks;
+        for name in names {
+            marks.remove(&name);
+        }
+        Action::Copy { dir, sources, dest }
+    }
+
+    /// Something was copied to `folder`. Only a pane that shows it is listed again, now
+    /// or as soon as it can be.
+    pub fn copied_to(&mut self, host: &str, dir: Direction, folder: &FsPath) {
+        let side = match dir {
+            Direction::Upload if host != self.host => return,
+            Direction::Upload => Side::Remote,
+            Direction::Download => Side::Local,
+        };
+        let (pane, feed) = self.side_mut(side);
+        feed.outdated |= pane.path == *folder;
+        self.catch_up();
     }
 
     // ---------------------------------------------------------------- input
 
     /// Everything but Ctrl+C, which closes any window.
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
-        // Meant for what has just ended by itself.
+        // Meant for what has just ended by itself. The question can always be left.
         if matches!(k.code, KeyCode::Esc | KeyCode::Enter)
+            && !matches!(self.dialog, Dialog::ConfirmDelete { .. })
             && self.ended.is_some_and(|t| t.elapsed() < TIME_TO_READ)
         {
             self.ended = Some(Instant::now());
@@ -925,7 +985,7 @@ impl Manager {
         }
         let action = self.on_dialog_key(k);
         if matches!(k.code, KeyCode::Char('y' | 'Y')) {
-            self.last_y = Some(Instant::now());
+            self.reading.pressed();
         }
         self.catch_up();
         action
@@ -949,7 +1009,7 @@ impl Manager {
             }
             Dialog::ConfirmDelete { chosen, count } => match k.code {
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {}
-                KeyCode::Char('y' | 'Y') if !has_modifier(k) && self.takes_yes() => {
+                KeyCode::Char('y' | 'Y') if !has_modifier(k) && self.reading.done() => {
                     self.delete(chosen, count)
                 }
                 _ => self.dialog = Dialog::ConfirmDelete { chosen, count },
@@ -985,6 +1045,9 @@ impl Manager {
             }
             KeyCode::Char('?') => self.dialog = Dialog::Help,
             KeyCode::Char('q') => return Action::Close,
+            KeyCode::Char('Q') => return Action::OpenQueue,
+            // Also tells why it cannot be done.
+            KeyCode::Char('c') => return self.copy(),
             KeyCode::Char('R') => {
                 self.refresh(Side::Local);
                 if self.is_stuck(Side::Remote) {
@@ -1144,7 +1207,7 @@ impl NameInput {
     }
 }
 
-fn has_modifier(k: KeyEvent) -> bool {
+pub(super) fn has_modifier(k: KeyEvent) -> bool {
     k.modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
@@ -1488,7 +1551,7 @@ mod tests {
                     reply,
                     ..
                 } => m.on_reply(side, worker, reply),
-                FilesMsg::Login { .. } => {}
+                FilesMsg::Login { .. } | FilesMsg::QueueLogin { .. } => {}
             }
         }
         assert_eq!(m.remote.path, root);
@@ -1537,7 +1600,8 @@ mod tests {
             let theme = crate::theme::Theme::by_name("dusk", &Default::default());
             let backend = ratatui::backend::TestBackend::new(100, 20);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
-            let draw = |f: &mut ratatui::Frame| crate::files::view::draw_manager(f, m, &theme);
+            let draw =
+                |f: &mut ratatui::Frame| crate::files::view::draw_manager(f, m, None, &theme);
             terminal.draw(draw).unwrap();
             let cells = terminal.backend().buffer().content();
             let screen: String = cells.iter().map(|c| c.symbol()).collect();
@@ -1705,7 +1769,7 @@ mod tests {
 
     /// The question is on the screen, and the user takes the time to read it.
     fn read(m: &mut Manager) {
-        m.question_drawn(true);
+        m.reading.drawn(true);
         pause(m);
     }
 
@@ -2213,7 +2277,7 @@ mod tests {
         press(&mut m, "y");
         pause(&mut m);
         assert!(asked(&m));
-        m.question_drawn(true);
+        m.reading.drawn(true);
         m.pass_time(Duration::from_millis(400));
         press(&mut m, "y");
         assert!(asked(&m));
@@ -2224,13 +2288,13 @@ mod tests {
         // The screen became too small, and then large again.
         pause(&mut m);
         for whole in [false, true] {
-            m.question_drawn(whole);
+            m.reading.drawn(whole);
             press(&mut m, "y");
             assert!(asked(&m), "{whole}");
         }
         assert!(dir.path().join("one/two").exists());
         read(&mut m);
-        m.question_drawn(true);
+        m.reading.drawn(true);
         press(&mut m, "y");
         assert!(matches!(m.dialog, Dialog::Deleting { .. }));
         until(&mut m, &rx, settled);
@@ -2245,12 +2309,12 @@ mod tests {
             go(&mut m, "one");
             press(&mut m, "dy");
             until(&mut m, &rx, asked);
-            m.question_drawn(true);
+            m.reading.drawn(true);
             m.pass_time(Duration::from_millis(delay));
             for _ in 0..100 {
                 press(&mut m, "y");
                 assert!(asked(&m), "{delay}");
-                m.question_drawn(true);
+                m.reading.drawn(true);
                 m.pass_time(Duration::from_millis(30));
             }
             assert!(dir.path().join("one/two").exists());
@@ -2288,9 +2352,8 @@ mod tests {
         go(&mut m, "file");
         press(&mut m, "d");
         until(&mut m, &rx, asked);
-        for code in late {
-            key(&mut m, code);
-        }
+        // Only the question itself can be left at once.
+        key(&mut m, KeyCode::Enter);
         assert!(asked(&m));
         read(&mut m);
         press(&mut m, "y");
@@ -2310,7 +2373,9 @@ mod tests {
                 press(&mut m, "d");
             }
             m.fail("gone");
-            assert_eq!(late.map(|code| key(&mut m, code)), [Action::Stay; 3]);
+            for code in late {
+                assert_eq!(key(&mut m, code), Action::Stay);
+            }
             pause(&mut m);
             assert_eq!(key(&mut m, KeyCode::Esc), Action::Close);
         }
@@ -2368,7 +2433,7 @@ mod tests {
         let theme = crate::theme::Theme::by_name("dusk", &Default::default());
         let backend = ratatui::backend::TestBackend::new(100, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        let draw = |f: &mut ratatui::Frame| crate::files::view::draw_manager(f, m, &theme);
+        let draw = |f: &mut ratatui::Frame| crate::files::view::draw_manager(f, m, None, &theme);
         terminal.draw(draw).unwrap();
         let cells = terminal.backend().buffer().content();
         cells.iter().map(|c| c.symbol()).collect()
@@ -2405,5 +2470,139 @@ mod tests {
         for pane in [&m.local, &m.remote] {
             assert!(names(pane).contains(&"new".to_string()));
         }
+    }
+
+    #[test]
+    fn esc_leaves_the_question_at_once() {
+        let (dir, mut m, rx) = live();
+        go(&mut m, "one");
+        press(&mut m, "d");
+        until(&mut m, &rx, asked);
+        assert_eq!(key(&mut m, KeyCode::Esc), Action::Stay);
+        assert!(matches!(m.dialog, Dialog::None));
+        // The second one may still have been meant for the counting.
+        assert_eq!(key(&mut m, KeyCode::Esc), Action::Stay);
+        pause(&mut m);
+        assert_eq!(key(&mut m, KeyCode::Esc), Action::Close);
+        assert!(dir.path().join("one/two").exists());
+    }
+
+    fn copy(sources: &[(&str, bool)], dir: Direction, dest: &str) -> Action {
+        Action::Copy {
+            dir,
+            sources: sources.iter().map(|(s, d)| (p(s), *d)).collect(),
+            dest: p(dest),
+        }
+    }
+
+    #[test]
+    fn copy_marked_to_other_pane() {
+        let mut m = still();
+        m.local.path = p("/here");
+        press(&mut m, "j  ");
+        let row = m.local.cursor;
+        let expected = [("/here/docs", true), ("/here/a", false)];
+        let expected = copy(&expected, Direction::Upload, "/work");
+        assert_eq!(press(&mut m, "c"), expected);
+        assert!(m.local.marks.is_empty() && m.notice.is_none());
+        assert_eq!(m.local.cursor, row);
+        // Without marks, what is under the cursor.
+        key(&mut m, KeyCode::Tab);
+        key(&mut m, KeyCode::End);
+        let expected = copy(&[("/work/add", false)], Direction::Download, "/here");
+        assert_eq!(press(&mut m, "c"), expected);
+        key(&mut m, KeyCode::Home);
+        assert_eq!(press(&mut m, "c"), Action::Stay);
+    }
+
+    #[test]
+    fn copy_needs_a_connection() {
+        for link in [Remote::Connecting, Remote::Failed("gone".into())] {
+            for side in [Side::Local, Side::Remote] {
+                let mut m = still();
+                press(&mut m, "j ");
+                m.active = side;
+                m.link = link.clone();
+                assert_eq!(press(&mut m, "c"), Action::Stay);
+                assert!(m.notice.as_deref().unwrap().contains("no connection"));
+                assert_eq!(m.local.marks.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_tells_what_it_leaves_out() {
+        let mut m = still();
+        let link = |name: &str, target| Entry {
+            target,
+            ..entry(name, Kind::Symlink)
+        };
+        let entries = vec![
+            link("broken", None),
+            entry("device", Kind::Other),
+            link("folder", Some(Kind::Dir)),
+            link("file", Some(Kind::File)),
+        ];
+        m.local.set_listing(p("/work"), entries, None);
+        go(&mut m, "broken");
+        assert_eq!(press(&mut m, "c"), Action::Stay);
+        let text = |m: &Manager| m.notice.clone().unwrap();
+        assert!(text(&m).ends_with(": broken"), "{}", text(&m));
+        let expected = [("/work/folder", true), ("/work/file", false)];
+        assert_eq!(
+            press(&mut m, "*c"),
+            copy(&expected, Direction::Upload, "/work")
+        );
+        assert!(text(&m).ends_with(": 2"), "{}", text(&m));
+        // They are still marked. What the filter hides is not copied, and stays too.
+        assert_eq!(m.local.marks.len(), 2);
+        press(&mut m, "*/fi");
+        key(&mut m, KeyCode::Enter);
+        assert_eq!(
+            press(&mut m, "c"),
+            copy(&expected[1..], Direction::Upload, "/work")
+        );
+        assert!(text(&m).contains("not shown"), "{}", text(&m));
+        assert_eq!(m.local.marks.len(), 1);
+        assert_eq!(press(&mut m, "c"), Action::Stay);
+        assert!(text(&m).contains("Nothing to copy"), "{}", text(&m));
+    }
+
+    #[test]
+    fn copied_folder_is_refreshed() {
+        let (dir, mut m, rx) = live();
+        let root = m.local.path.clone();
+        m.active = Side::Remote;
+        go(&mut m, "three");
+        press(&mut m, " ");
+        go(&mut m, "file");
+        std::fs::write(dir.path().join("a"), "").unwrap();
+        // Another host, another folder.
+        m.copied_to("web-2", Direction::Upload, &root);
+        m.copied_to("web-1", Direction::Upload, &root.join(b"one"));
+        assert!(settled(&m));
+        m.copied_to("web-1", Direction::Upload, &root);
+        assert!(!m.local.loading && m.remote.loading);
+        until(&mut m, &rx, settled);
+        assert_eq!(names(&m.remote), ["..", "one", "three", "a", "file"]);
+        assert_eq!(names(&m.local), ["..", "one", "three", "file"]);
+        assert_eq!(current(&m.remote), "file");
+        assert!(m.remote.marks.contains(&b"three"[..]));
+        // Any host can bring something to this machine.
+        m.copied_to("web-2", Direction::Download, &root);
+        assert!(m.local.loading && !m.remote.loading);
+        until(&mut m, &rx, settled);
+    }
+
+    #[test]
+    fn copied_folder_waits_for_the_counting() {
+        let (_dir, mut m, rx) = live();
+        let root = m.local.path.clone();
+        go(&mut m, "one");
+        press(&mut m, "d");
+        m.copied_to("web-1", Direction::Download, &root);
+        assert!(!m.local.loading && m.local_feed.outdated);
+        until(&mut m, &rx, |m| !m.local_feed.outdated);
+        assert!(asked(&m));
     }
 }

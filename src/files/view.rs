@@ -4,6 +4,8 @@ use super::fs::{Entry, FsError, Kind};
 use super::manager::{Chosen, Dialog, Feed, Manager, NameInput, Remote, Side, chosen_name, safe};
 use super::pane::{Pane, Problem, RowRef, SortBy, is_folder};
 use super::path::{FsPath, display_name};
+use super::queue::Progress;
+use super::queue_view::progress_line;
 use super::worker::MAX_ERRORS;
 use crate::i18n::{Noun, count};
 use crate::input::TextArea;
@@ -33,16 +35,22 @@ const SHORTEST_PATH: usize = 6;
 const DIALOG: u16 = 64;
 const DIALOG_TEXT: usize = DIALOG as usize - 2;
 /// With less of a name than this, the question would not tell what it is about.
-const SHORTEST_NAME: usize = 12;
+pub(super) const SHORTEST_NAME: usize = 12;
 /// How many names or errors a dialog lists.
 const MOST_ROWS: usize = 10;
 /// A listing that takes longer is said to be loading.
 const SLOW: Duration = Duration::from_millis(300);
 
-pub fn draw_manager(f: &mut Frame, m: &mut Manager, t: &Theme) {
+/// `progress` is that of the queue.
+pub fn draw_manager(f: &mut Frame, m: &mut Manager, progress: Option<&Progress>, t: &Theme) {
     let area = f.area();
     f.render_widget(Block::new().style(t.base()), area);
-    let [main, bottom] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    let copying = Constraint::Length(progress.is_some().into());
+    let [main, middle, bottom] =
+        Layout::vertical([Constraint::Min(3), copying, Constraint::Length(1)]).areas(area);
+    if let Some(progress) = progress {
+        f.render_widget(progress_line(progress, middle.width.into(), t), middle);
+    }
     let (left, right) = match (area.width < WITH_BOTH, m.active) {
         (true, Side::Local) => (main, Rect::default()),
         (true, Side::Remote) => (Rect::default(), main),
@@ -77,11 +85,19 @@ pub fn draw_manager(f: &mut Frame, m: &mut Manager, t: &Theme) {
         }
         Dialog::Help => draw_help(f, t),
         Dialog::Mkdir(edit) => {
-            draw_name(f, tr!(fm_mkdir), vec![name_folder(m, edit)], edit, t);
+            draw_name(
+                f,
+                tr!(fm_mkdir),
+                vec![name_folder(m, edit, text_width(f))],
+                edit,
+                t,
+            );
         }
         Dialog::Rename { from, edit } => {
-            let old = clip(&display_name(from), DIALOG_TEXT);
-            draw_name(f, tr!(fm_rename), vec![name_folder(m, edit), old], edit, t);
+            let width = text_width(f);
+            let old = clip(&display_name(from), width);
+            let above = vec![name_folder(m, edit, width), old];
+            draw_name(f, tr!(fm_rename), above, edit, t);
         }
         Dialog::Counting { .. } => {
             let top = vec![Line::styled(tr!(fm_counting), t.dim())];
@@ -133,7 +149,7 @@ pub fn draw_manager(f: &mut Frame, m: &mut Manager, t: &Theme) {
             draw_box(f, tr!(fm_report_title), top, rows, bottom, t);
         }
     }
-    m.question_drawn(asked);
+    m.reading.drawn(asked);
 }
 
 fn hint_line(m: &Manager, t: &Theme) -> Line<'static> {
@@ -158,6 +174,7 @@ fn hint_line(m: &Manager, t: &Theme) -> Line<'static> {
                 ("Tab", tr!(h_panel)),
                 ("?", tr!(h_help)),
                 ("Esc", tr!(h_close)),
+                ("Q", tr!(h_queue)),
             ],
         );
     }
@@ -167,10 +184,12 @@ fn hint_line(m: &Manager, t: &Theme) -> Line<'static> {
             ("Tab", tr!(h_panel)),
             ("Enter", tr!(h_open)),
             ("Space", tr!(h_mark)),
+            ("c", tr!(h_copy)),
             ("/", tr!(h_filter)),
             // These two must not be cut off on a narrow screen.
             ("?", tr!(h_help)),
             ("Esc", tr!(h_close)),
+            ("Q", tr!(h_queue)),
             ("r", tr!(h_rename)),
             ("n", tr!(h_new_folder)),
             ("d", tr!(h_del)),
@@ -386,8 +405,8 @@ fn shown_name(e: &Entry, width: u16) -> String {
 }
 
 /// The pane behind the dialog may show another one by now.
-fn name_folder(m: &Manager, edit: &NameInput) -> String {
-    tail(&shown_path(m.active, &edit.parent), DIALOG_TEXT)
+fn name_folder(m: &Manager, edit: &NameInput, width: usize) -> String {
+    tail(&shown_path(m.active, &edit.parent), width)
 }
 
 fn draw_name(f: &mut Frame, title: &str, above: Vec<String>, edit: &NameInput, t: &Theme) {
@@ -403,7 +422,7 @@ fn draw_name(f: &mut Frame, title: &str, above: Vec<String>, edit: &NameInput, t
 }
 
 /// `above` is what the text is about.
-fn draw_input(
+pub(super) fn draw_input(
     f: &mut Frame,
     title: &str,
     mut above: Vec<String>,
@@ -441,7 +460,7 @@ fn draw_input(
 }
 
 /// The lines in the middle of a dialog, of which only those that fit are made.
-struct Rows<'a> {
+pub(super) struct Rows<'a> {
     len: usize,
     /// There were more than `len`.
     and_more: bool,
@@ -449,7 +468,7 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    fn none() -> Rows<'static> {
+    pub fn none() -> Rows<'static> {
         Rows {
             len: 0,
             and_more: false,
@@ -472,11 +491,15 @@ impl Rows<'_> {
 }
 
 /// How wide the text of a dialog can be on this screen.
-fn text_width(f: &Frame) -> usize {
+pub(super) fn text_width(f: &Frame) -> usize {
     usize::from(f.area().width.saturating_sub(4)).min(DIALOG_TEXT)
 }
 
-fn wrapped(text: &str, width: usize, style: Style) -> impl Iterator<Item = Line<'static>> {
+pub(super) fn wrapped(
+    text: &str,
+    width: usize,
+    style: Style,
+) -> impl Iterator<Item = Line<'static>> {
     let lines = wrap(text, width).into_iter();
     lines.map(move |line| Line::styled(line, style))
 }
@@ -519,7 +542,7 @@ fn fitting_question(
 fn draw_question(f: &mut Frame, m: &Manager, chosen: &Chosen, count: u64, t: &Theme) -> bool {
     let width = text_width(f);
     // Not until it counts.
-    let key = if m.takes_yes() { t.key() } else { t.dim() };
+    let key = if m.reading.done() { t.key() } else { t.dim() };
     let keys = Line::from(vec![
         Span::styled(" y", key),
         Span::raw(tr!(yes)),
@@ -576,7 +599,14 @@ fn one_error(path: &FsPath, e: &FsError, width: usize) -> String {
 }
 
 /// On a low screen first the rows give way, then the end of `top`.
-fn draw_box(f: &mut Frame, title: &str, top: Vec<Line>, rows: Rows, bottom: Vec<Line>, t: &Theme) {
+pub(super) fn draw_box(
+    f: &mut Frame,
+    title: &str,
+    top: Vec<Line>,
+    rows: Rows,
+    bottom: Vec<Line>,
+    t: &Theme,
+) {
     let fixed = top.len() + bottom.len() + 1;
     let room = usize::from(f.area().height.saturating_sub(4)).saturating_sub(fixed);
     let rows = rows.lines(room.min(MOST_ROWS));
@@ -605,6 +635,8 @@ fn draw_help(f: &mut Frame, t: &Theme) {
         (".", tr!(hf_hidden)),
         ("s / S", tr!(hk_sort)),
         ("g", tr!(hf_goto)),
+        ("c", tr!(hf_copy)),
+        ("Q", tr!(hf_queue)),
         ("n", tr!(hf_mkdir)),
         ("r", tr!(hf_rename)),
         ("d Delete", tr!(hf_delete)),
@@ -629,7 +661,7 @@ fn draw_help(f: &mut Frame, t: &Theme) {
 }
 
 /// Cut to at most `w` cells, without padding.
-fn clip(s: &str, w: usize) -> String {
+pub(super) fn clip(s: &str, w: usize) -> String {
     match util::width(s) <= w {
         true => s.to_string(),
         false => util::fit(s, w).trim_end().to_string(),
@@ -638,34 +670,53 @@ fn clip(s: &str, w: usize) -> String {
 
 /// Lines of at most `w` cells, broken at spaces where there are any. Nothing is left
 /// out but spaces at the break.
-fn wrap(s: &str, w: usize) -> Vec<String> {
+pub(crate) fn wrap(s: &str, w: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
-    let mut used = 0;
     for word in s.split_inclusive(' ') {
-        if used > 0 && used + util::width(word.trim_end()) > w {
+        if !line.is_empty() && util::width(&(line.clone() + word.trim_end())) > w {
             lines.push(std::mem::take(&mut line));
-            used = 0;
         }
-        for c in word.chars() {
-            let cells = util::width(c.encode_utf8(&mut [0; 4]));
-            if used > 0 && used + cells > w {
-                if c == ' ' {
-                    continue;
-                }
-                lines.push(std::mem::take(&mut line));
-                used = 0;
+        line.push_str(word);
+        while util::width(&line) > w {
+            let end = fitting(&line, w);
+            let rest = line.split_off(end);
+            lines.push(std::mem::replace(&mut line, rest));
+            // Only the space at the break is left.
+            if line == " " {
+                line.clear();
             }
-            line.push(c);
-            used += cells;
         }
     }
-    lines.push(line);
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
     lines
 }
 
+/// How many bytes of `s` fit in `w` cells; at least one character. Several characters
+/// together can be wider than each by itself, so only the width of the whole counts.
+fn fitting(s: &str, w: usize) -> usize {
+    let ends: Vec<usize> = s.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+    let fits = |n: usize| ends.get(n).is_some_and(|end| util::width(&s[..*end]) <= w);
+    // Not the whole text again and again: it may be very long.
+    let mut above = 1;
+    while fits(above) {
+        above *= 2;
+    }
+    let mut below = above / 2;
+    while above - below > 1 {
+        let middle = (below + above) / 2;
+        match fits(middle) {
+            true => below = middle,
+            false => above = middle,
+        }
+    }
+    ends.get(below).copied().unwrap_or(s.len())
+}
+
 /// Without the middle, if it is too long: names often differ only at the end.
-fn shorten(s: &str, w: usize) -> String {
+pub(super) fn shorten(s: &str, w: usize) -> String {
     if util::width(s) <= w {
         return s.to_string();
     }
@@ -679,7 +730,7 @@ fn shorten(s: &str, w: usize) -> String {
 }
 
 /// The end of a path that is too long says more than its beginning.
-fn tail(s: &str, w: usize) -> String {
+pub(super) fn tail(s: &str, w: usize) -> String {
     if util::width(s) <= w {
         return s.to_string();
     }
@@ -700,26 +751,31 @@ fn tail(s: &str, w: usize) -> String {
 
 /// As `ls -h` does: "4K", "1.2G".
 pub fn human_size(n: u64) -> String {
+    let (value, power) = scaled(n);
+    value + ["", "K", "M", "G", "T", "P", "E"][power]
+}
+
+/// The number to show, and how many times it was divided by 1024.
+pub(super) fn scaled(n: u64) -> (String, usize) {
     if n < 1024 {
-        return n.to_string();
+        return (n.to_string(), 0);
     }
     let mut value = n as f64 / 1024.0;
-    let mut units = "KMGTPE".chars();
-    let mut unit = units.next();
+    let mut power = 1;
     // From here on it would be rounded to 1024.
     while value >= 1023.5 {
         value /= 1024.0;
-        unit = units.next();
+        power += 1;
     }
     let digits = usize::from(value < 9.95);
     let text = format!("{value:.digits$}");
     let text = text.strip_suffix(".0").unwrap_or(&text);
-    format!("{text}{}", unit.unwrap_or_default())
+    (text.to_string(), power)
 }
 
 /// "2026-12-22 14:30", local time; empty if there is no such date.
 #[cfg(unix)]
-fn date(secs: i64) -> String {
+pub(super) fn date(secs: i64) -> String {
     let secs = secs as libc::time_t;
     // SAFETY: `tm` is plain data, and all zeros is a valid value of it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -733,7 +789,7 @@ fn date(secs: i64) -> String {
 }
 
 #[cfg(not(unix))]
-fn date(secs: i64) -> String {
+pub(super) fn date(secs: i64) -> String {
     utc(secs)
 }
 
@@ -815,7 +871,7 @@ mod tests {
     fn draw(m: &mut Manager, w: u16, h: u16) -> Vec<String> {
         let theme = Theme::by_name("dusk", &Default::default());
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-        terminal.draw(|f| draw_manager(f, m, &theme)).unwrap();
+        terminal.draw(|f| draw_manager(f, m, None, &theme)).unwrap();
         let buffer = terminal.backend().buffer();
         let line = |y| (0..w).map(|x| buffer[(x, y)].symbol()).collect();
         (0..h).map(line).collect()
@@ -876,7 +932,9 @@ mod tests {
         for w in [100, 81, 60, 45, 12] {
             let theme = Theme::by_name("dusk", &Default::default());
             let mut terminal = Terminal::new(TestBackend::new(w, 10)).unwrap();
-            terminal.draw(|f| draw_manager(f, &mut m, &theme)).unwrap();
+            terminal
+                .draw(|f| draw_manager(f, &mut m, None, &theme))
+                .unwrap();
             let buffer = terminal.backend().buffer();
             for y in 1..8 {
                 assert_eq!(buffer[(w - 1, y)].symbol(), "│", "{w}x{y}");
@@ -950,7 +1008,9 @@ mod tests {
             m.dialog = Dialog::Goto(input);
             let theme = Theme::by_name("dusk", &Default::default());
             let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-            terminal.draw(|f| draw_manager(f, &mut m, &theme)).unwrap();
+            terminal
+                .draw(|f| draw_manager(f, &mut m, None, &theme))
+                .unwrap();
             let at = terminal.get_cursor_position().unwrap();
             let buffer = terminal.backend().buffer();
             let line: String = (0..100).map(|x| buffer[(x, at.y)].symbol()).collect();
@@ -1324,6 +1384,47 @@ mod tests {
         let screen = draw(&mut m, 60, 10).join("\n");
         for text in ["start-", "…", "-end/", "(214 items)"] {
             assert!(screen.contains(text), "{text} in\n{screen}");
+        }
+    }
+
+    /// Its two characters together are wider than each by itself.
+    #[test]
+    fn a_heart_can_be_deleted() {
+        for name in ["❤️.txt", &"❤️".repeat(60)] {
+            for (w, h) in [(100, 24), (60, 24), (40, 24)] {
+                let mut m = asking(&[name], 0);
+                let screen = draw(&mut m, w, h).join("\n");
+                assert!(screen.contains("(214"), "{w}: {screen}");
+            }
+            for w in 2..20 {
+                let lines = wrap(name, w);
+                assert!(lines.iter().all(|l| util::width(l) <= w), "{lines:?}");
+                assert_eq!(lines.concat(), name);
+            }
+        }
+        assert_eq!(wrap("one two  three", 4), ["one ", "two ", "thre", "e"]);
+        assert_eq!(wrap("one two", 3), ["one", "two"]);
+        assert_eq!(wrap("", 3), [""]);
+    }
+
+    #[test]
+    fn folder_of_a_name_keeps_its_end() {
+        let mut m = manager();
+        m.active = Side::Remote;
+        let parent = FsPath(format!("/{}/the-end", "long/".repeat(20)).into());
+        for old in [None, Some(b"old".to_vec())] {
+            let edit = NameInput {
+                parent: parent.clone(),
+                ..naming("new", None)
+            };
+            m.dialog = match old {
+                None => Dialog::Mkdir(edit),
+                Some(from) => Dialog::Rename { from, edit },
+            };
+            for w in [100, 60, 40] {
+                let screen = draw(&mut m, w, 24).join("\n");
+                assert!(screen.contains("/the-end"), "{w}: {screen}");
+            }
         }
     }
 }
