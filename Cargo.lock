@@ -1491,6 +1491,7 @@ dependencies = [
  "clap",
  "directories",
  "glob",
+ "libc",
  "nucleo-matcher",
  "ratatui",
  "serde",
