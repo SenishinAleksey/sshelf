@@ -11,6 +11,7 @@ host = ["个主机"]
 match = ["个匹配"]
 file = ["个文件"]
 tunnel = ["条隧道"]
+item = ["个项目"]
 
 [strings]
 
@@ -18,6 +19,8 @@ tunnel = ["条隧道"]
 top_summary = " · {} · 排序 {} {}"
 readonly_badge = " 只读 "
 sort_name = "名称"
+sort_size = "大小"
+sort_date = "日期"
 sort_recent = "最近"
 sort_frequent = "常用"
 
@@ -92,6 +95,13 @@ h_tags = "标签"
 h_group = "分组"
 h_tunnel = "隧道"
 h_files = "文件"
+h_open = "打开"
+h_panel = "面板"
+h_mark = "标记"
+h_hidden = "隐藏"
+h_sort = "排序"
+h_path = "路径"
+h_refresh = "刷新"
 h_keys = "密钥"
 h_help = "帮助"
 h_quit = "退出"
@@ -159,8 +169,32 @@ hk_theme = "下一个主题"
 hk_copy = "复制 ssh 命令"
 hk_tunnel = "启动隧道 (端口转发)"
 hk_tunnels = "隧道面板"
+hk_files = "文件管理器"
 hk_keys = "密钥: copy-id、生成、指定"
 hk_quit = "退出"
+
+# file manager
+fm_help_title = "文件 · Esc 关闭帮助"
+hf_open = "打开文件夹"
+hf_up = "上级文件夹"
+hf_panel = "另一个面板"
+hf_mark = "标记并下移"
+hf_invert = "反转标记"
+hf_filter = "按名称筛选"
+hf_hidden = "显示 / 隐藏隐藏文件"
+hf_goto = "打开路径"
+hf_refresh = "刷新两个面板，重新连接"
+hf_mouse = "单击选择，双击打开，滚轮滚动"
+hf_esc = "依次清除筛选、标记，然后关闭"
+fm_connecting = "连接中…"
+fm_login_failed = "登录失败"
+fm_login_again = "服务器要求重新登录"
+fm_retry = "按 R 重试"
+fm_loading = "加载中…"
+fm_marked = "已标记: {}，{}"
+fm_marks_hidden = "未显示: {}"
+fm_goto = "打开路径"
+fm_goto_hint = "绝对路径、相对于此文件夹的路径或 ~"
 
 # status messages
 st_reload_failed = "重新加载失败: {}"

@@ -1,5 +1,9 @@
 //! Application state and input handling. Drawing lives in `ui.rs`.
 
+use crate::files::fs::FsError;
+use crate::files::manager::{Action, FilesMsg, Manager};
+use crate::files::path::FsPath;
+use crate::files::queue::Connection;
 use crate::form::{FKey, HostForm, Kind};
 use crate::input::TextArea;
 use crate::keys::{self, Key};
@@ -8,6 +12,7 @@ use crate::meta::{Meta, SortBy};
 use crate::paths::Paths;
 use crate::probe::{BgMsg, Effective, Job, Ping, Pool, ProbeCtx};
 use crate::settings::Settings;
+use crate::sftp::session::{ConnectError, Sessions};
 use crate::sshconfig::{Config, HostEntry};
 use crate::theme::{self, Theme};
 use crate::tunnels::{self, Tunnels};
@@ -20,7 +25,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -109,6 +114,7 @@ pub enum Mode {
     Transfer(Transfer),
     Keys(KeysView),
     Import(ImportView),
+    Files(Box<Manager>),
 }
 
 /// A command to run in the foreground with the TUI suspended.
@@ -119,6 +125,8 @@ pub struct External {
     /// the user wants to read).
     pub pause: bool,
     pub session: bool,
+    /// Logs in to this host for the file manager.
+    pub login: Option<String>,
 }
 
 pub struct App {
@@ -144,6 +152,13 @@ pub struct App {
     pool: Pool,
     rx: Receiver<BgMsg>,
     pub tunnels: Tunnels,
+    pub sessions: Sessions,
+    files_tx: Sender<FilesMsg>,
+    files_rx: Receiver<FilesMsg>,
+    /// The id of the last file manager.
+    last_manager: u64,
+    /// The folders each host's file manager was left in, local and remote.
+    last_dirs: HashMap<String, (FsPath, FsPath)>,
 
     pub status: Option<(String, Level, Instant)>,
     pub pending: Option<External>,
@@ -172,6 +187,11 @@ impl App {
             },
             tx,
         );
+        let (files_tx, files_rx) = channel();
+        let sessions = Sessions::new(
+            settings.ssh_bin.clone(),
+            custom_config.then(|| config_path.clone()),
+        );
         let theme = Theme::by_name(&settings.theme, &settings.colors);
         let mut app = App {
             readonly: settings.readonly,
@@ -193,6 +213,11 @@ impl App {
             pool,
             rx,
             tunnels: Tunnels::default(),
+            sessions,
+            files_tx,
+            files_rx,
+            last_manager: 0,
+            last_dirs: HashMap::new(),
             status: None,
             pending: None,
             quit: false,
@@ -268,6 +293,9 @@ impl App {
                     self.ping.insert(name, p);
                 }
             }
+        }
+        while let Ok(msg) = self.files_rx.try_recv() {
+            self.on_files(msg);
         }
         for (host, reason) in self.tunnels.poll() {
             let reason = if reason.is_empty() {
@@ -571,6 +599,9 @@ impl App {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.on_key(k),
             Event::Mouse(m) => {
+                if let Mode::Files(files) = &mut self.mode {
+                    return files.on_mouse(m);
+                }
                 if !matches!(self.mode, Mode::Normal | Mode::Search) {
                     return;
                 }
@@ -608,8 +639,8 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if matches!(self.mode, Mode::Normal | Mode::Search) {
                 self.request_quit();
-            } else {
-                self.mode = Mode::Normal;
+            } else if let Mode::Files(m) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                self.close_files(&m);
             }
             return;
         }
@@ -633,6 +664,17 @@ impl App {
             Mode::Transfer(t) => self.on_transfer(t, key),
             Mode::Keys(k) => self.on_keys(k, key),
             Mode::Import(v) => self.on_import(v, key),
+            Mode::Files(mut m) => match m.on_key(key) {
+                Action::Stay => Mode::Files(m),
+                Action::Reconnect => {
+                    self.log_in(&mut m);
+                    Mode::Files(m)
+                }
+                Action::Close => {
+                    self.close_files(&m);
+                    Mode::Normal
+                }
+            },
         };
     }
 
@@ -690,6 +732,7 @@ impl App {
             title: name,
             pause: false,
             session: true,
+            login: None,
         });
     }
 
@@ -852,6 +895,11 @@ impl App {
             }
             KeyCode::Char('F') => self.mode = Mode::Tunnels { sel: 0, log: false },
             KeyCode::Char('x') => {
+                if let Some(name) = self.need_host() {
+                    self.open_files(name);
+                }
+            }
+            KeyCode::Char('X') => {
                 if let Some(name) = self.need_host() {
                     self.mode = Mode::Transfer(Transfer {
                         host: name,
@@ -1259,6 +1307,7 @@ impl App {
                     title: "ssh-keygen".into(),
                     pause: true,
                     session: false,
+                    login: None,
                 });
             }
         }
@@ -1290,6 +1339,85 @@ impl App {
             },
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Mode::Normal,
             _ => Mode::Confirm(c),
+        }
+    }
+
+    // ---------------------------------------------------------------- files
+
+    fn open_files(&mut self, host: String) {
+        self.last_manager += 1;
+        let nowhere = || (FsPath(Vec::new()), FsPath(Vec::new()));
+        let dirs = self.last_dirs.get(&host).cloned().unwrap_or_else(nowhere);
+        let mut m = Manager::new(self.last_manager, host, dirs, self.files_tx.clone());
+        m.open_local();
+        self.log_in(&mut m);
+        self.mode = Mode::Files(Box::new(m));
+    }
+
+    /// In the background, without questions. Ends with `FilesMsg::Login`.
+    fn log_in(&self, m: &mut Manager) {
+        m.connecting();
+        let (sessions, out) = (self.sessions.clone(), self.files_tx.clone());
+        let (manager, host) = (m.id, m.host.clone());
+        std::thread::spawn(move || {
+            let result = sessions.ensure(&host);
+            // Nobody listens when sshelf is about to exit.
+            let _ = out.send(FilesMsg::Login {
+                manager,
+                host,
+                result,
+            });
+        });
+    }
+
+    fn close_files(&mut self, m: &Manager) {
+        self.last_dirs.insert(m.host.clone(), m.dirs());
+        self.sessions.close(&m.host);
+    }
+
+    fn on_files(&mut self, msg: FilesMsg) {
+        match msg {
+            FilesMsg::Pane {
+                manager,
+                side,
+                reply,
+            } => {
+                if let Mode::Files(m) = &mut self.mode
+                    && m.id == manager
+                {
+                    m.on_reply(side, reply);
+                }
+            }
+            FilesMsg::Login {
+                manager,
+                host,
+                result,
+            } => {
+                let Some(m) = open_manager(&mut self.mode, &host) else {
+                    // It was closed before this login began, so that closing the
+                    // connection did not stop it.
+                    if result.is_ok() {
+                        self.sessions.close(&host);
+                    }
+                    return;
+                };
+                if m.id != manager {
+                    return;
+                }
+                match result {
+                    Ok(()) => open_channel(&self.sessions, m),
+                    Err(ConnectError::Failed(why)) => m.fail(&why),
+                    Err(ConnectError::NeedsTerminal) => {
+                        self.pending = Some(External {
+                            argv: self.sessions.login_argv(&host),
+                            title: host.clone(),
+                            pause: false,
+                            session: false,
+                            login: Some(host),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1348,6 +1476,7 @@ impl App {
                     title: format!("sftp {}", t.host),
                     pause: false,
                     session: true,
+                    login: None,
                 });
                 return Mode::Normal;
             }
@@ -1397,6 +1526,7 @@ impl App {
                     title: format!("scp {}", t.host),
                     pause: true,
                     session: false,
+                    login: None,
                 });
                 return Mode::Normal;
             }
@@ -1488,6 +1618,7 @@ impl App {
                         title: format!("ssh-copy-id {host}"),
                         pause: true,
                         session: false,
+                        login: None,
                     });
                     return Mode::Normal;
                 }
@@ -1585,7 +1716,14 @@ impl App {
 
     /// Called after an external command returns.
     pub fn after_external(&mut self, ext: &External, ok: bool, code: Option<i32>) {
-        if ext.session {
+        if let Some(host) = &ext.login {
+            match open_manager(&mut self.mode, host) {
+                // The user has answered the questions: no more of them.
+                Some(m) if ok => open_channel(&self.sessions, m),
+                Some(m) => m.fail(tr!(fm_login_failed)),
+                None => self.sessions.close(host),
+            }
+        } else if ext.session {
             if code == Some(255) {
                 self.set_status(tr!(st_conn_failed, ext.title), Level::Error);
             } else if self.settings.exit_after_session {
@@ -1597,9 +1735,226 @@ impl App {
     }
 }
 
+/// The file manager on the screen, if it is of this host.
+fn open_manager<'a>(mode: &'a mut Mode, host: &str) -> Option<&'a mut Manager> {
+    match mode {
+        Mode::Files(m) if m.host == host => Some(m),
+        _ => None,
+    }
+}
+
+/// Over a connection that is there. If the file manager is closed meanwhile, its
+/// thread drops the channel.
+fn open_channel(sessions: &Sessions, m: &mut Manager) {
+    let (sessions, host) = (sessions.clone(), m.host.clone());
+    m.open_remote(Box::new(move || match sessions.open(&host) {
+        Ok(channel) => Ok(Connection {
+            fs: Box::new(channel.client),
+            kill: Some(channel.kill),
+        }),
+        Err(e) => Err(FsError::Disconnected(match e {
+            ConnectError::NeedsTerminal => tr!(fm_login_again).into(),
+            ConnectError::Failed(why) => why,
+        })),
+    }));
+}
+
 fn own_keys(h: &HostEntry) -> Vec<String> {
     h.options
         .iter()
         .map(|(k, _)| k.to_ascii_lowercase())
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::files::manager::{Remote, Side};
+
+    /// An app with one host, and an ssh that only says why it failed.
+    struct Bench {
+        _dir: tempfile::TempDir,
+        app: App,
+        ssh: PathBuf,
+    }
+
+    fn bench(ssh_says: &str) -> Bench {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("config"), "Host web-1\nHost web-2\n").unwrap();
+        let ssh = at("ssh");
+        script(&ssh, ssh_says);
+        let settings = Settings {
+            ssh_bin: ssh.display().to_string(),
+            ping_on_start: false,
+            ..Settings::default()
+        };
+        let paths = Paths {
+            settings: at("config.toml"),
+            meta: at("meta.json"),
+            backups: at("backups"),
+            locales: at("locales"),
+        };
+        let app = App::new(settings, paths, at("config"), true).unwrap();
+        Bench {
+            _dir: dir,
+            app,
+            ssh,
+        }
+    }
+
+    /// Written by another process: if this one had it open, a child that another
+    /// test starts at that moment would too, and it could not be run.
+    fn script(ssh: &std::path::Path, says: &str) {
+        let write = "printf '#!/bin/sh\\necho \"%s\" >&2\\nexit 255\\n' \"$2\" > \"$1.new\" \\
+                     && chmod 755 \"$1.new\" && mv \"$1.new\" \"$1\"";
+        let written = std::process::Command::new("sh")
+            .args(["-c", write, "sh"])
+            .arg(ssh)
+            .arg(says)
+            .status();
+        assert!(written.unwrap().success());
+    }
+
+    const REFUSED: &str = "me@web-1: Permission denied (publickey,password).";
+
+    impl Bench {
+        fn press(&mut self, code: KeyCode) {
+            self.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+
+        fn manager(&mut self) -> &mut Manager {
+            match &mut self.app.mode {
+                Mode::Files(m) => m,
+                _ => panic!("no file manager"),
+            }
+        }
+
+        fn wait(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(&self.app) {
+                assert!(Instant::now() < deadline, "never happened: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+                self.app.tick();
+            }
+        }
+    }
+
+    fn link(app: &App) -> Option<&Remote> {
+        match &app.mode {
+            Mode::Files(m) => Some(&m.link),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn terminal_login_once_per_key() {
+        let mut b = bench(REFUSED);
+        b.press(KeyCode::Char('x'));
+        for _ in 0..2 {
+            assert_eq!(link(&b.app), Some(&Remote::Connecting));
+            b.wait("the terminal is asked for", |a| a.pending.is_some());
+            let ext = b.app.pending.take().unwrap();
+            assert_eq!(ext.login.as_deref(), Some("web-1"));
+            assert!(ext.argv.ends_with(&["--".into(), "web-1".into()]));
+            assert!(!ext.session);
+            b.app.after_external(&ext, false, Some(255));
+            assert_eq!(link(&b.app), Some(&Remote::Failed("Login failed".into())));
+            b.app.tick();
+            assert!(b.app.pending.is_none());
+            b.press(KeyCode::Char('R'));
+        }
+        // It worked in the terminal, but then the server does not let us in.
+        b.wait("the terminal is asked for", |a| a.pending.is_some());
+        let ext = b.app.pending.take().unwrap();
+        b.app.after_external(&ext, true, Some(0));
+        b.wait("the channel fails", |a| {
+            matches!(link(a), Some(Remote::Failed(_)))
+        });
+        assert!(b.app.pending.is_none());
+    }
+
+    #[test]
+    fn failed_login_shows_the_reason() {
+        let mut b = bench("ssh: connect to host web-1 port 22: \u{1b}[2JConnection refused");
+        b.press(KeyCode::Char('x'));
+        b.wait("it fails", |a| matches!(link(a), Some(Remote::Failed(_))));
+        let Remote::Failed(why) = &b.manager().link else {
+            panic!("it was failed");
+        };
+        assert!(why.contains("Connection refused") && !why.contains('\u{1b}'));
+        assert!(b.app.pending.is_none());
+    }
+
+    #[test]
+    fn closed_manager_asks_for_nothing() {
+        let mut b = bench(REFUSED);
+        b.press(KeyCode::Char('x'));
+        let first = b.manager().id;
+        b.press(KeyCode::Esc);
+        assert!(matches!(b.app.mode, Mode::Normal));
+        let login = |manager, host: &str, result| FilesMsg::Login {
+            manager,
+            host: host.into(),
+            result,
+        };
+        let refused = || Err(ConnectError::NeedsTerminal);
+        b.app.on_files(login(first, "web-1", refused()));
+        assert!(b.app.pending.is_none());
+        // Nor does it speak for the next one.
+        script(&b.ssh, "Connection refused");
+        b.press(KeyCode::Down);
+        b.press(KeyCode::Char('x'));
+        let second = b.manager().id;
+        assert_ne!(first, second);
+        b.app.on_files(login(first, "web-1", refused()));
+        b.app.on_files(login(first, "web-2", refused()));
+        b.app.on_files(login(first, "web-2", Ok(())));
+        assert_eq!(link(&b.app), Some(&Remote::Connecting));
+        assert!(b.app.pending.is_none());
+        let error = FsError::Disconnected("old".into());
+        b.app.on_files(FilesMsg::Pane {
+            manager: first,
+            side: Side::Remote,
+            reply: crate::files::worker::Reply::ListFailed { r#gen: 0, error },
+        });
+        assert_eq!(link(&b.app), Some(&Remote::Connecting));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        b.app.on_key(ctrl_c);
+        assert!(matches!(b.app.mode, Mode::Normal) && !b.app.quit);
+    }
+
+    #[test]
+    fn folders_are_remembered_for_the_host() {
+        let mut b = bench("Connection refused");
+        let folder = b._dir.path().canonicalize().unwrap();
+        b.press(KeyCode::Char('x'));
+        let listed = |a: &App| matches!(&a.mode, Mode::Files(m) if !m.local.loading);
+        b.wait("the folder is listed", listed);
+        let start = b.manager().local.path.clone();
+        b.press(KeyCode::Char('g'));
+        for c in folder.to_str().unwrap().chars() {
+            b.press(KeyCode::Char(c));
+        }
+        b.press(KeyCode::Enter);
+        b.wait("the folder is listed", listed);
+        let there = b.manager().local.path.clone();
+        assert_eq!(there.display(), folder.to_str().unwrap());
+        b.press(KeyCode::Char('q'));
+        b.press(KeyCode::Char('x'));
+        b.wait("the folder is listed", listed);
+        assert_eq!(b.manager().local.path, there);
+        b.press(KeyCode::Esc);
+        b.press(KeyCode::Down);
+        b.press(KeyCode::Char('x'));
+        b.wait("the folder is listed", listed);
+        assert_eq!(b.manager().local.path, start);
+    }
+
+    #[test]
+    fn capital_x_opens_scp() {
+        let mut b = bench("Connection refused");
+        b.press(KeyCode::Char('X'));
+        assert!(matches!(b.app.mode, Mode::Transfer(_)));
+    }
 }

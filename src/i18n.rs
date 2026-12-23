@@ -118,9 +118,10 @@ pub enum Noun {
     Match,
     File,
     Tunnel,
+    Item,
 }
 
-pub const NOUNS: &[&str] = &["host", "match", "file", "tunnel"];
+pub const NOUNS: &[&str] = &["host", "match", "file", "tunnel", "item"];
 
 impl Noun {
     fn key(self) -> &'static str {
@@ -129,6 +130,7 @@ impl Noun {
             Noun::Match => "match",
             Noun::File => "file",
             Noun::Tunnel => "tunnel",
+            Noun::Item => "item",
         }
     }
 }
@@ -157,6 +159,8 @@ keys! {
     top_summary,
     readonly_badge,
     sort_name,
+    sort_size,
+    sort_date,
     sort_recent,
     sort_frequent,
     hosts_title,
@@ -223,6 +227,13 @@ keys! {
     h_group,
     h_tunnel,
     h_files,
+    h_open,
+    h_panel,
+    h_mark,
+    h_hidden,
+    h_sort,
+    h_path,
+    h_refresh,
     h_keys,
     h_help,
     h_quit,
@@ -286,8 +297,30 @@ keys! {
     hk_copy,
     hk_tunnel,
     hk_tunnels,
+    hk_files,
     hk_keys,
     hk_quit,
+    fm_help_title,
+    hf_open,
+    hf_up,
+    hf_panel,
+    hf_mark,
+    hf_invert,
+    hf_filter,
+    hf_hidden,
+    hf_goto,
+    hf_refresh,
+    hf_mouse,
+    hf_esc,
+    fm_connecting,
+    fm_login_failed,
+    fm_login_again,
+    fm_retry,
+    fm_loading,
+    fm_marked,
+    fm_marks_hidden,
+    fm_goto,
+    fm_goto_hint,
     st_reload_failed,
     st_tunnel_stopped,
     st_exited,

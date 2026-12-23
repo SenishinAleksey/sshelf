@@ -11,6 +11,7 @@ host = ["host", "hosts"]
 match = ["match", "matches"]
 file = ["file", "files"]
 tunnel = ["tunnel", "tunnels"]
+item = ["item", "items"]
 
 [strings]
 
@@ -18,6 +19,8 @@ tunnel = ["tunnel", "tunnels"]
 top_summary = " · {} · sort {} {}"
 readonly_badge = " READ-ONLY "
 sort_name = "name"
+sort_size = "size"
+sort_date = "date"
 sort_recent = "recent"
 sort_frequent = "frequent"
 
@@ -92,6 +95,13 @@ h_tags = "tags"
 h_group = "group"
 h_tunnel = "tunnel"
 h_files = "files"
+h_open = "open"
+h_panel = "panel"
+h_mark = "mark"
+h_hidden = "hidden"
+h_sort = "sort"
+h_path = "go to"
+h_refresh = "refresh"
 h_keys = "keys"
 h_help = "help"
 h_quit = "quit"
@@ -159,8 +169,32 @@ hk_theme = "next theme"
 hk_copy = "copy ssh command"
 hk_tunnel = "start tunnel (port forward)"
 hk_tunnels = "tunnels panel"
+hk_files = "file manager"
 hk_keys = "keys: copy-id, generate, assign"
 hk_quit = "quit"
+
+# file manager
+fm_help_title = "Files · Esc to close help"
+hf_open = "open folder"
+hf_up = "folder above"
+hf_panel = "other panel"
+hf_mark = "mark and move down"
+hf_invert = "invert marks"
+hf_filter = "filter by name"
+hf_hidden = "show / hide hidden files"
+hf_goto = "open a path"
+hf_refresh = "refresh both panels, reconnect"
+hf_mouse = "click select, double-click open, wheel scroll"
+hf_esc = "clear filter, then marks, then close"
+fm_connecting = "connecting…"
+fm_login_failed = "Login failed"
+fm_login_again = "The server asks to log in again"
+fm_retry = "Press R to try again"
+fm_loading = "loading…"
+fm_marked = "marked: {}, {}"
+fm_marks_hidden = "not shown: {}"
+fm_goto = "Open a path"
+fm_goto_hint = "Absolute, relative to this folder, or ~"
 
 # status messages
 st_reload_failed = "Reload failed: {}"

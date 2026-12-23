@@ -11,6 +11,7 @@ host = ["host", "hosts"]
 match = ["resultado", "resultados"]
 file = ["arquivo", "arquivos"]
 tunnel = ["túnel", "túneis"]
+item = ["item", "itens"]
 
 [strings]
 
@@ -18,6 +19,8 @@ tunnel = ["túnel", "túneis"]
 top_summary = " · {} · ordem {} {}"
 readonly_badge = " SOMENTE LEITURA "
 sort_name = "nome"
+sort_size = "tamanho"
+sort_date = "data"
 sort_recent = "recentes"
 sort_frequent = "frequentes"
 
@@ -92,6 +95,13 @@ h_tags = "tags"
 h_group = "grupo"
 h_tunnel = "túnel"
 h_files = "arquivos"
+h_open = "abrir"
+h_panel = "painel"
+h_mark = "marcar"
+h_hidden = "ocultos"
+h_sort = "ordenar"
+h_path = "ir para"
+h_refresh = "atualizar"
 h_keys = "chaves"
 h_help = "ajuda"
 h_quit = "sair"
@@ -159,8 +169,32 @@ hk_theme = "próximo tema"
 hk_copy = "copiar comando ssh"
 hk_tunnel = "iniciar túnel (port forward)"
 hk_tunnels = "painel de túneis"
+hk_files = "gerenciador de arquivos"
 hk_keys = "chaves: copy-id, gerar, atribuir"
 hk_quit = "sair"
+
+# file manager
+fm_help_title = "Arquivos · Esc para fechar a ajuda"
+hf_open = "abrir pasta"
+hf_up = "pasta acima"
+hf_panel = "outro painel"
+hf_mark = "marcar e descer"
+hf_invert = "inverter marcas"
+hf_filter = "filtrar por nome"
+hf_hidden = "mostrar / esconder arquivos ocultos"
+hf_goto = "abrir um caminho"
+hf_refresh = "atualizar os dois painéis, reconectar"
+hf_mouse = "clique seleciona, duplo clique abre, roda rola"
+hf_esc = "limpar filtro, depois marcas, depois fechar"
+fm_connecting = "conectando…"
+fm_login_failed = "Falha no login"
+fm_login_again = "O servidor pede login novamente"
+fm_retry = "Pressione R para tentar de novo"
+fm_loading = "carregando…"
+fm_marked = "marcados: {}, {}"
+fm_marks_hidden = "não visíveis: {}"
+fm_goto = "Abrir um caminho"
+fm_goto_hint = "Absoluto, relativo a esta pasta ou ~"
 
 # status messages
 st_reload_failed = "Falha ao recarregar: {}"

@@ -11,6 +11,7 @@ host = ["host", "hosty", "hostów"]
 match = ["wynik", "wyniki", "wyników"]
 file = ["plik", "pliki", "plików"]
 tunnel = ["tunel", "tunele", "tuneli"]
+item = ["element", "elementy", "elementów"]
 
 [strings]
 
@@ -18,6 +19,8 @@ tunnel = ["tunel", "tunele", "tuneli"]
 top_summary = " · {} · sortuj: {} {}"
 readonly_badge = " TYLKO ODCZYT "
 sort_name = "nazwa"
+sort_size = "rozmiar"
+sort_date = "data"
 sort_recent = "ostatnie"
 sort_frequent = "częste"
 
@@ -92,6 +95,13 @@ h_tags = "tagi"
 h_group = "grupa"
 h_tunnel = "tunel"
 h_files = "pliki"
+h_open = "otwórz"
+h_panel = "panel"
+h_mark = "zaznacz"
+h_hidden = "ukryte"
+h_sort = "sortuj"
+h_path = "ścieżka"
+h_refresh = "odśwież"
 h_keys = "klucze"
 h_help = "pomoc"
 h_quit = "wyjdź"
@@ -159,8 +169,32 @@ hk_theme = "następny motyw"
 hk_copy = "kopiuj polecenie ssh"
 hk_tunnel = "uruchom tunel (port forward)"
 hk_tunnels = "panel tuneli"
+hk_files = "menedżer plików"
 hk_keys = "klucze: copy-id, generuj, przypisz"
 hk_quit = "wyjdź"
+
+# file manager
+fm_help_title = "Pliki · Esc zamyka pomoc"
+hf_open = "otwórz folder"
+hf_up = "folder wyżej"
+hf_panel = "drugi panel"
+hf_mark = "zaznacz i przejdź niżej"
+hf_invert = "odwróć zaznaczenie"
+hf_filter = "filtruj po nazwie"
+hf_hidden = "pokaż / ukryj ukryte pliki"
+hf_goto = "otwórz ścieżkę"
+hf_refresh = "odśwież oba panele, połącz ponownie"
+hf_mouse = "klik wybiera, dwuklik otwiera, kółko przewija"
+hf_esc = "wyczyść filtr, potem zaznaczenie, potem zamknij"
+fm_connecting = "łączenie…"
+fm_login_failed = "Logowanie nie powiodło się"
+fm_login_again = "Serwer prosi o ponowne zalogowanie"
+fm_retry = "Naciśnij R, aby spróbować ponownie"
+fm_loading = "wczytywanie…"
+fm_marked = "zaznaczone: {}, {}"
+fm_marks_hidden = "niewidoczne: {}"
+fm_goto = "Otwórz ścieżkę"
+fm_goto_hint = "Pełna, względem tego folderu lub ~"
 
 # status messages
 st_reload_failed = "Przeładowanie nieudane: {}"

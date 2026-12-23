@@ -2,6 +2,7 @@
 //! the list area and scroll offset are recorded for mouse hit-testing.
 
 use crate::app::{App, Level, Mode, Row, Transfer};
+use crate::files::view::draw_manager;
 use crate::form::{HostForm, Kind};
 use crate::i18n::{Noun, count};
 use crate::meta::ago;
@@ -17,6 +18,16 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Para
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let t = app.theme.clone();
+    if let Mode::Files(m) = &mut app.mode {
+        draw_manager(f, m, &t);
+        if app.status.is_some() {
+            let bottom = f.area().rows().next_back().unwrap_or_default();
+            f.render_widget(Clear, bottom);
+            f.render_widget(Block::new().style(t.base()), bottom);
+            draw_bottom(f, app, bottom, &t);
+        }
+        return;
+    }
     f.render_widget(Block::new().style(t.base()), f.area());
     let [top, main, bottom] = Layout::vertical([
         Constraint::Length(1),
@@ -135,7 +146,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 .collect();
             draw_menu(f, &t, tr!(import_title), items, v.sel, 70, 20);
         }
-        Mode::Normal | Mode::Search => {}
+        // The manager takes the whole screen, see above.
+        Mode::Normal | Mode::Search | Mode::Files(_) => {}
     }
     app.mode = mode;
 }
@@ -550,7 +562,7 @@ fn draw_details(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
     );
 }
 
-fn hints(t: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
+pub(crate) fn hints(t: &Theme, pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in pairs {
         spans.push(Span::styled(k.to_string(), t.key()));
@@ -620,7 +632,7 @@ fn draw_bottom(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
 
 // ------------------------------------------------------------------ modals
 
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
+pub(crate) fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width.saturating_sub(2));
     let h = h.min(area.height.saturating_sub(2));
     Rect {
@@ -631,7 +643,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
-fn modal_block<'a>(t: &Theme, title: &str) -> Block<'a> {
+pub(crate) fn modal_block<'a>(t: &Theme, title: &str) -> Block<'a> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(t.accent))
@@ -1010,7 +1022,8 @@ fn draw_help(f: &mut Frame, t: &Theme) {
                 ("c", tr!(hk_copy)),
                 ("f", tr!(hk_tunnel)),
                 ("F", tr!(hk_tunnels)),
-                ("x", "scp / sftp / sshfs"),
+                ("x", tr!(hk_files)),
+                ("X", "scp / sftp / sshfs"),
                 ("K", tr!(hk_keys)),
                 ("q", tr!(hk_quit)),
             ],

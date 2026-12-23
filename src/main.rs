@@ -108,10 +108,12 @@ fn main() -> Result<()> {
         app.set_status(w.clone(), app::Level::Warn);
     }
     let mut terminal = ratatui::init();
+    restore_only_for_this_thread();
     execute!(stdout(), EnableMouseCapture)?;
     let res = run(&mut terminal, &mut app);
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
+    app.sessions.close_all();
     if app.settings.kill_tunnels_on_exit {
         app.tunnels.stop_all();
     } else if app.tunnels.running() > 0 {
@@ -121,6 +123,18 @@ fn main() -> Result<()> {
         );
     }
     res
+}
+
+/// ratatui's panic hook restores the terminal whichever thread panics. In the
+/// background that is reported on the screen, which has to stay as it is.
+fn restore_only_for_this_thread() {
+    let main = std::thread::current().id();
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == main {
+            restore(info);
+        }
+    }));
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {

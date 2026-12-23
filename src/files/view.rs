@@ -1,0 +1,615 @@
+//! Draws the file manager.
+
+use super::fs::{Entry, Kind};
+use super::manager::{Dialog, Feed, Manager, Remote, Side};
+use super::pane::{Pane, RowRef, SortBy, is_folder};
+use super::path::display_name;
+use crate::i18n::{Noun, count};
+use crate::input::TextArea;
+use crate::theme::Theme;
+use crate::ui::{centered, hints, modal_block};
+use crate::util;
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use std::path::Path;
+use std::time::Duration;
+
+/// Below this width dates are not shown.
+const WITH_DATES: u16 = 80;
+/// Below this width only the active pane is.
+const WITH_BOTH: u16 = 50;
+/// "1023K" and a space before it.
+const SIZE_WIDTH: u16 = 6;
+/// "2026-12-22 14:30" and a space before it.
+const DATE_WIDTH: u16 = 17;
+/// A listing that takes longer is said to be loading.
+const SLOW: Duration = Duration::from_millis(300);
+
+pub fn draw_manager(f: &mut Frame, m: &mut Manager, t: &Theme) {
+    let area = f.area();
+    f.render_widget(Block::new().style(t.base()), area);
+    let [main, bottom] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    let (left, right) = match (area.width < WITH_BOTH, m.active) {
+        (true, Side::Local) => (main, Rect::default()),
+        (true, Side::Remote) => (Rect::default(), main),
+        (false, _) => {
+            let half = Constraint::Percentage(50);
+            let [left, right] = Layout::horizontal([half, half]).areas(main);
+            (left, right)
+        }
+    };
+    for (side, pane_area) in [(Side::Local, left), (Side::Remote, right)] {
+        let feed = m.side_mut(side).1;
+        feed.area = pane_area;
+        feed.rows = Rect::default();
+        if !pane_area.is_empty() {
+            draw_pane(f, m, side, area.width >= WITH_DATES, t);
+        }
+    }
+    f.render_widget(Paragraph::new(hint_line(m, t)), bottom);
+    match &m.dialog {
+        Dialog::Goto(input) => draw_goto(f, input, t),
+        Dialog::Help => draw_help(f, t),
+        Dialog::None | Dialog::Filter => {}
+    }
+}
+
+fn hint_line(m: &Manager, t: &Theme) -> Line<'static> {
+    if matches!(m.dialog, Dialog::Filter) {
+        return hints(
+            t,
+            &[
+                (tr!(h_type), tr!(h_filter)),
+                ("↑↓", tr!(h_move)),
+                ("Enter", tr!(h_keep_filter)),
+                ("Esc", tr!(h_clear)),
+            ],
+        );
+    }
+    if !m.is_ready(m.active) {
+        return hints(
+            t,
+            &[
+                ("Tab", tr!(h_panel)),
+                ("?", tr!(h_help)),
+                ("Esc", tr!(h_close)),
+            ],
+        );
+    }
+    hints(
+        t,
+        &[
+            ("Tab", tr!(h_panel)),
+            ("Enter", tr!(h_open)),
+            ("Space", tr!(h_mark)),
+            ("/", tr!(h_filter)),
+            // These two must not be cut off on a narrow screen.
+            ("?", tr!(h_help)),
+            ("Esc", tr!(h_close)),
+            ("g", tr!(h_path)),
+            ("R", tr!(h_refresh)),
+            (".", tr!(h_hidden)),
+            ("s", tr!(h_sort)),
+        ],
+    )
+}
+
+fn draw_pane(f: &mut Frame, m: &mut Manager, side: Side, dates: bool, t: &Theme) {
+    let active = m.active == side;
+    let typing = active && matches!(m.dialog, Dialog::Filter);
+    let ready = m.is_ready(side);
+    let (pane, feed) = m.side(side);
+    let border = if active { t.accent } else { t.border };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(border));
+    let inner = block.inner(feed.area);
+    // Between the corners.
+    let room = inner.width as usize;
+
+    let name = match side {
+        Side::Local => format!(" {} ", tr!(tr_local)),
+        Side::Remote => format!(" {} ", display_name(m.host.as_bytes())),
+    };
+    let name = clip(&name, room);
+    let path = match side {
+        Side::Local if !pane.path.0.is_empty() => util::tilde(Path::new(&pane.path.display())),
+        _ => pane.path.display(),
+    };
+    let path = tail(&path, room.saturating_sub(util::width(&name) + 1));
+    let mut title = vec![Span::styled(name, t.title())];
+    if !path.is_empty() {
+        title.push(Span::styled(format!("{path} "), Style::new().fg(t.fg)));
+    }
+    let mut block = block.title(Line::from(title));
+    if ready {
+        let (left, right) = summary(pane, feed, room, t);
+        block = block.title_bottom(left);
+        if let Some(right) = right {
+            block = block.title_bottom(right.alignment(Alignment::Right));
+        }
+    }
+    f.render_widget(block, feed.area);
+    if !ready {
+        return draw_link(f, &m.link, inner, t);
+    }
+
+    let mut rows = inner;
+    if (typing || !pane.filter().is_empty()) && !inner.is_empty() {
+        let [input, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        // The user typed it, but may have pasted anything.
+        let text = display_name(pane.filter().as_bytes());
+        let text = tail(&text, room.saturating_sub(4));
+        let style = if typing { t.accent() } else { t.dim() };
+        let x = input.x + 3 + util::width(&text) as u16;
+        let line = Line::from(vec![Span::styled(" / ", style), Span::raw(text)]);
+        f.render_widget(Paragraph::new(line), input);
+        if typing && x < input.right() {
+            f.set_cursor_position((x, input.y));
+        }
+        rows = rest;
+    }
+    let (pane, feed) = m.side_mut(side);
+    feed.rows = rows;
+    draw_rows(f, pane, rows, active, dates, t);
+}
+
+/// What stands in place of the entries while there is no connection.
+fn draw_link(f: &mut Frame, link: &Remote, area: Rect, t: &Theme) {
+    let lines = match link {
+        Remote::Ready => return,
+        Remote::Connecting => vec![Line::styled(tr!(fm_connecting), t.dim())],
+        Remote::Failed(why) => vec![
+            Line::styled(why.as_str(), Style::new().fg(t.err)),
+            Line::raw(""),
+            Line::styled(tr!(fm_retry), t.dim()),
+        ],
+    };
+    let text = Paragraph::new(lines).wrap(Wrap { trim: true });
+    f.render_widget(text, area);
+}
+
+/// The bottom line of a pane: what is in it, and the order if there is room.
+fn summary(
+    pane: &Pane,
+    feed: &Feed,
+    room: usize,
+    t: &Theme,
+) -> (Line<'static>, Option<Line<'static>>) {
+    let (text, style) = if let Some(e) = &pane.error {
+        (e.clone(), Style::new().fg(t.err))
+    } else if pane.loading && feed.waited() >= SLOW {
+        (tr!(fm_loading).to_string(), t.dim())
+    } else if !pane.marks.is_empty() {
+        let marked = pane.targets();
+        let files = marked.iter().filter(|e| e.meta.kind == Kind::File);
+        let size = files.fold(0u64, |sum, e| sum.saturating_add(e.meta.size));
+        let mut text = tr!(fm_marked, marked.len(), human_size(size));
+        let hidden = pane.hidden_marks();
+        if hidden > 0 {
+            text += " · ";
+            text += &tr!(fm_marks_hidden, hidden);
+        }
+        (text, Style::new().fg(t.warn))
+    } else if pane.path.0.is_empty() {
+        return (Line::default(), None);
+    } else {
+        let up = usize::from(pane.path.parent().is_some());
+        (count(pane.len() - up, Noun::Item), t.dim())
+    };
+    let left = format!(" {} ", clip(&text, room.saturating_sub(2)));
+    let sort = match pane.sort() {
+        SortBy::Name => tr!(sort_name),
+        SortBy::Size => tr!(sort_size),
+        SortBy::Date => tr!(sort_date),
+    };
+    let arrow = if pane.reverse() { "↓" } else { "↑" };
+    let right = format!(" {sort} {arrow} ");
+    let fits = util::width(&left) + util::width(&right) < room;
+    (
+        Line::styled(left, style),
+        fits.then(|| Line::styled(right, t.dim())),
+    )
+}
+
+/// Only the entries that fit are looked at: there may be very many.
+fn draw_rows(f: &mut Frame, pane: &mut Pane, area: Rect, active: bool, dates: bool, t: &Theme) {
+    let height = area.height as usize;
+    let first = (pane.cursor + 1).saturating_sub(height);
+    let last = pane.cursor.min(pane.len().saturating_sub(height));
+    pane.offset = pane.offset.clamp(first.min(last), last);
+
+    // By columns, so that a name whose width is disputed moves nothing.
+    let columns = [
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(SIZE_WIDTH),
+        Constraint::Length(if dates { DATE_WIDTH } else { 0 }),
+    ];
+    let shown = (pane.offset..pane.len()).zip(area.rows());
+    for (i, line) in shown {
+        if active && i == pane.cursor {
+            f.buffer_mut().set_style(line, t.selected());
+        }
+        let [mark, name, size, date_area] = Layout::horizontal(columns).areas(line);
+        let Some(RowRef::Entry(e)) = pane.row(i) else {
+            f.render_widget(Span::raw(".."), name);
+            continue;
+        };
+        let marked = pane.marks.contains(&e.name);
+        let mut style = Style::new();
+        if is_folder(e) {
+            style = style.fg(t.accent2).add_modifier(Modifier::BOLD);
+        }
+        if marked {
+            style = style.fg(t.warn);
+            f.render_widget(Span::styled("*", style), mark);
+        }
+        f.render_widget(Span::styled(shown_name(e, name.width), style), name);
+        if e.meta.kind == Kind::File {
+            let text = Line::raw(human_size(e.meta.size)).alignment(Alignment::Right);
+            f.render_widget(text, size);
+        }
+        if dates && let Some(mtime) = e.meta.mtime {
+            let text = Line::styled(date(mtime), t.dim()).alignment(Alignment::Right);
+            f.render_widget(text, date_area);
+        }
+    }
+    if pane.len() == 0 && !pane.filter().is_empty() {
+        f.render_widget(Span::styled(tr!(no_matches), t.dim()), area);
+    }
+}
+
+fn shown_name(e: &Entry, width: u16) -> String {
+    let mut name = display_name(&e.name);
+    if is_folder(e) {
+        name.push('/');
+    }
+    clip(&name, width as usize)
+}
+
+fn draw_goto(f: &mut Frame, input: &TextArea, t: &Theme) {
+    let area = centered(f.area(), 64, 5);
+    f.render_widget(Clear, area);
+    let block = modal_block(t, tr!(fm_goto));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [line, _, hint] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    let [prompt, text] =
+        Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(line);
+    f.render_widget(Span::styled("› ", t.accent()), prompt);
+    // A long path scrolls with the cursor.
+    let hidden = input
+        .cursor_x()
+        .saturating_sub(text.width.saturating_sub(1));
+    f.render_widget(Paragraph::new(input.value()).scroll((0, hidden)), text);
+    if !text.is_empty() {
+        f.set_cursor_position((text.x + input.cursor_x() - hidden, text.y));
+    }
+    f.render_widget(Span::styled(tr!(fm_goto_hint), t.dim()), hint);
+}
+
+fn draw_help(f: &mut Frame, t: &Theme) {
+    let keys = [
+        ("↑↓ j k", tr!(hk_move)),
+        ("PgUp PgDn Home End", tr!(hk_jump)),
+        ("Enter → l", tr!(hf_open)),
+        ("Backspace ← h", tr!(hf_up)),
+        ("Tab", tr!(hf_panel)),
+        ("Space", tr!(hf_mark)),
+        ("*", tr!(hf_invert)),
+        ("/", tr!(hf_filter)),
+        (".", tr!(hf_hidden)),
+        ("s / S", tr!(hk_sort)),
+        ("g", tr!(hf_goto)),
+        ("R", tr!(hf_refresh)),
+        (tr!(hk_mouse_key), tr!(hf_mouse)),
+        ("Esc", tr!(hf_esc)),
+        ("q", tr!(h_close)),
+    ];
+    let area = centered(f.area(), 78, keys.len() as u16 + 2);
+    f.render_widget(Clear, area);
+    let lines: Vec<Line> = keys
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::styled(format!(" {}", util::pad(k, 20)), t.key()),
+                Span::raw(*d),
+            ])
+        })
+        .collect();
+    let block = modal_block(t, tr!(fm_help_title));
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Cut to at most `w` cells, without padding.
+fn clip(s: &str, w: usize) -> String {
+    match util::width(s) <= w {
+        true => s.to_string(),
+        false => util::fit(s, w).trim_end().to_string(),
+    }
+}
+
+/// The end of a path that is too long says more than its beginning.
+fn tail(s: &str, w: usize) -> String {
+    if util::width(s) <= w {
+        return s.to_string();
+    }
+    let mut start = s.len();
+    for (i, _) in s.char_indices().rev() {
+        if util::width(&s[i..]) >= w {
+            break;
+        }
+        start = i;
+    }
+    match w {
+        0 => String::new(),
+        _ => format!("…{}", &s[start..]),
+    }
+}
+
+/// As `ls -h` does: "4K", "1.2G".
+pub fn human_size(n: u64) -> String {
+    if n < 1024 {
+        return n.to_string();
+    }
+    let mut value = n as f64 / 1024.0;
+    let mut units = "KMGTPE".chars();
+    let mut unit = units.next();
+    // From here on it would be rounded to 1024.
+    while value >= 1023.5 {
+        value /= 1024.0;
+        unit = units.next();
+    }
+    let digits = usize::from(value < 9.95);
+    let text = format!("{value:.digits$}");
+    let text = text.strip_suffix(".0").unwrap_or(&text);
+    format!("{text}{}", unit.unwrap_or_default())
+}
+
+/// "2026-12-22 14:30", local time; empty if there is no such date.
+#[cfg(unix)]
+fn date(secs: i64) -> String {
+    let secs = secs as libc::time_t;
+    // SAFETY: `tm` is plain data, and all zeros is a valid value of it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to values that live through the call.
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return String::new();
+    }
+    let (year, month) = (i64::from(tm.tm_year) + 1900, tm.tm_mon + 1);
+    let (day, hour, minute) = (tm.tm_mday, tm.tm_hour, tm.tm_min);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+#[cfg(not(unix))]
+fn date(secs: i64) -> String {
+    utc(secs)
+}
+
+/// The same in UTC, for systems without `localtime_r`.
+#[cfg(any(not(unix), test))]
+fn utc(secs: i64) -> String {
+    let (days, minutes) = (secs.div_euclid(86400), secs.rem_euclid(86400) / 60);
+    // Far enough, and nothing below overflows.
+    if days.abs() > 1_000_000_000 {
+        return String::new();
+    }
+    // Years that start in March end with the leap day; 400 of them always have
+    // 146097 days.
+    let days = days + 719_468;
+    let (era, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = era * 400 + year + i64::from(month <= 2);
+    let (hour, minute) = (minutes / 60, minutes % 60);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::files::fs::{Kind, Meta};
+    use crate::files::path::FsPath;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::sync::mpsc::channel;
+
+    /// 2026-12-22 14:30, local time.
+    fn afternoon() -> i64 {
+        // SAFETY: `tm` is plain data, and all zeros is a valid value of it.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        (tm.tm_year, tm.tm_mon, tm.tm_mday) = (126, 11, 22);
+        (tm.tm_hour, tm.tm_min, tm.tm_isdst) = (14, 30, -1);
+        // SAFETY: a valid pointer to a value that lives through the call.
+        unsafe { libc::mktime(&mut tm) as i64 }
+    }
+
+    fn entry(name: &str, kind: Kind, size: u64) -> Entry {
+        Entry {
+            name: name.as_bytes().to_vec(),
+            meta: Meta {
+                kind,
+                size,
+                mtime: Some(afternoon()),
+                mode: None,
+                owner: None,
+            },
+            target: None,
+        }
+    }
+
+    fn manager_with(entries: Vec<Entry>) -> Manager {
+        let none = || FsPath(Vec::new());
+        let mut m = Manager::new(1, "web-1".into(), (none(), none()), channel().0);
+        m.link = Remote::Ready;
+        m.local
+            .set_listing(FsPath(b"/work".into()), entries.clone(), None);
+        m.remote
+            .set_listing(FsPath(b"/var/www".into()), entries, None);
+        m
+    }
+
+    fn manager() -> Manager {
+        manager_with(vec![
+            entry("assets", Kind::Dir, 4096),
+            entry("backup.tar", Kind::File, 1288490189),
+        ])
+    }
+
+    fn draw(m: &mut Manager, w: u16, h: u16) -> Vec<String> {
+        let theme = Theme::by_name("dusk", &Default::default());
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw_manager(f, m, &theme)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let line = |y| (0..w).map(|x| buffer[(x, y)].symbol()).collect();
+        (0..h).map(line).collect()
+    }
+
+    fn press(m: &mut Manager, code: KeyCode) {
+        m.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn draws_two_panes() {
+        let screen = draw(&mut manager(), 100, 20).join("\n");
+        for text in ["/work", "web-1 /var/www", "2 items", "2026-12-22 14:30"] {
+            assert!(screen.contains(text), "{text} in\n{screen}");
+        }
+        for text in ["assets/", "backup.tar", "1.2G"] {
+            assert_eq!(screen.matches(text).count(), 2, "{text} in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn narrow_hides_date() {
+        let screen = draw(&mut manager(), 70, 20).join("\n");
+        assert!(!screen.contains("2026-12-22"));
+        assert_eq!(screen.matches("1.2G").count(), 2);
+    }
+
+    #[test]
+    fn very_narrow_shows_active_only() {
+        let mut m = manager();
+        let screen = draw(&mut m, 45, 20).join("\n");
+        assert!(screen.contains("/work") && !screen.contains("web-1"));
+        press(&mut m, KeyCode::Tab);
+        let screen = draw(&mut m, 45, 20).join("\n");
+        assert!(!screen.contains("/work") && screen.contains("web-1"));
+    }
+
+    #[test]
+    fn escape_sequence_in_name_is_not_drawn() {
+        let evil = "\x1b[2Jevil\u{202e}\n";
+        let mut m = manager_with(vec![entry(evil, Kind::File, 1)]);
+        m.remote.path = FsPath(evil.as_bytes().to_vec());
+        m.local.error = Some(crate::files::manager::safe(evil));
+        let mut screen = draw(&mut m, 100, 20).join("");
+        m.fail(evil);
+        screen += &draw(&mut m, 100, 20).join("");
+        assert!(screen.contains("evil"));
+        assert!(!screen.contains(['\x1b', '\u{202e}', '\n']));
+    }
+
+    #[test]
+    fn wide_names_fit() {
+        let name = "とても長い日本語のファイル名です。とても長い日本語のファイル名です";
+        let mut m = manager_with(vec![entry(name, Kind::File, 5)]);
+        for w in [100, 81, 60, 45, 12] {
+            let theme = Theme::by_name("dusk", &Default::default());
+            let mut terminal = Terminal::new(TestBackend::new(w, 10)).unwrap();
+            terminal.draw(|f| draw_manager(f, &mut m, &theme)).unwrap();
+            let buffer = terminal.backend().buffer();
+            for y in 1..8 {
+                assert_eq!(buffer[(w - 1, y)].symbol(), "│", "{w}x{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_screens_do_not_panic() {
+        let mut m = manager();
+        for dialog in [KeyCode::Null, KeyCode::Char('?'), KeyCode::Char('g')] {
+            m.dialog = Dialog::None;
+            press(&mut m, dialog);
+            for (w, h) in [(1, 1), (3, 2), (10, 4), (50, 3), (200, 5)] {
+                draw(&mut m, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_page_with_the_cursor() {
+        let names = (0..100).map(|i| entry(&format!("f{i:02}"), Kind::File, 1));
+        let mut m = manager_with(names.collect());
+        press(&mut m, KeyCode::End);
+        let screen = draw(&mut m, 100, 20).join("\n");
+        assert!(screen.contains("f99") && screen.contains("f83"));
+        // Shorter by a filter: the page is filled again.
+        press(&mut m, KeyCode::Char('/'));
+        press(&mut m, KeyCode::Char('9'));
+        let screen = draw(&mut m, 100, 20);
+        assert!(screen[1].contains("/ 9"), "{}", screen[1]);
+        assert!(screen[1..].concat().contains("f99"));
+        let last = screen[17].split('│').nth(1).unwrap();
+        assert!(last.contains("f98") || last.contains("f99"), "{last}");
+    }
+
+    #[test]
+    fn marks_and_failure_are_shown() {
+        let mut m = manager();
+        press(&mut m, KeyCode::End);
+        press(&mut m, KeyCode::Char(' '));
+        let screen = draw(&mut m, 100, 20).join("\n");
+        assert!(screen.contains("marked: 1, 1.2G"), "{screen}");
+        assert!(screen.contains("*backup.tar"));
+        m.link = Remote::Connecting;
+        assert!(draw(&mut m, 100, 20).concat().contains("connecting…"));
+        m.fail("Connection refused");
+        let screen = draw(&mut m, 100, 20).concat();
+        assert!(screen.contains("Connection refused"));
+        assert!(screen.contains("Press R to try again"));
+    }
+
+    #[test]
+    fn human_sizes() {
+        for (n, text) in [
+            (0, "0"),
+            (1023, "1023"),
+            (4096, "4K"),
+            (1288490189, "1.2G"),
+            (10 * 1024 + 200, "10K"),
+            (1024 * 1024 - 1, "1M"),
+            (u64::MAX, "16E"),
+        ] {
+            assert_eq!(human_size(n), text);
+        }
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(date(afternoon()), "2026-12-22 14:30");
+        assert_eq!(date(i64::MAX), "");
+        assert_eq!(utc(1_798_122_600), "2026-12-24 14:30");
+        assert_eq!(utc(951_782_400), "2000-02-29 00:00");
+        assert_eq!(utc(-1), "1969-12-31 23:59");
+        assert_eq!(utc(i64::MAX), "");
+        assert_eq!(utc(i64::MIN), "");
+    }
+
+    #[test]
+    fn long_paths_keep_their_end() {
+        assert_eq!(tail("/a/b", 4), "/a/b");
+        assert_eq!(tail("/usr/share/doc", 6), "…e/doc");
+        assert_eq!(tail("/フォルダ", 5), "…ルダ");
+        assert_eq!(tail("abc", 0), "");
+    }
+}

@@ -11,6 +11,7 @@ host = ["Host", "Hosts"]
 match = ["Treffer", "Treffer"]
 file = ["Datei", "Dateien"]
 tunnel = ["Tunnel", "Tunnel"]
+item = ["Element", "Elemente"]
 
 [strings]
 
@@ -18,6 +19,8 @@ tunnel = ["Tunnel", "Tunnel"]
 top_summary = " · {} · Sortierung {} {}"
 readonly_badge = " NUR LESEN "
 sort_name = "Name"
+sort_size = "Größe"
+sort_date = "Datum"
 sort_recent = "zuletzt"
 sort_frequent = "häufig"
 
@@ -92,6 +95,13 @@ h_tags = "Tags"
 h_group = "Gruppe"
 h_tunnel = "Tunnel"
 h_files = "Dateien"
+h_open = "öffnen"
+h_panel = "Bereich"
+h_mark = "markieren"
+h_hidden = "versteckte"
+h_sort = "sortieren"
+h_path = "Pfad"
+h_refresh = "aktualisieren"
 h_keys = "Schlüssel"
 h_help = "Hilfe"
 h_quit = "beenden"
@@ -159,8 +169,32 @@ hk_theme = "nächstes Theme"
 hk_copy = "ssh-Befehl kopieren"
 hk_tunnel = "Tunnel starten (Port-Weiterleitung)"
 hk_tunnels = "Tunnel-Übersicht"
+hk_files = "Dateimanager"
 hk_keys = "Schlüssel: copy-id, erzeugen, zuweisen"
 hk_quit = "beenden"
+
+# file manager
+fm_help_title = "Dateien · Esc schließt die Hilfe"
+hf_open = "Ordner öffnen"
+hf_up = "Ordner darüber"
+hf_panel = "anderer Bereich"
+hf_mark = "markieren und weiter nach unten"
+hf_invert = "Markierungen umkehren"
+hf_filter = "nach Name filtern"
+hf_hidden = "versteckte Dateien zeigen / verbergen"
+hf_goto = "Pfad öffnen"
+hf_refresh = "beide Bereiche aktualisieren, neu verbinden"
+hf_mouse = "Klick wählt, Doppelklick öffnet, Rad scrollt"
+hf_esc = "Filter leeren, dann Markierungen, dann schließen"
+fm_connecting = "verbinde…"
+fm_login_failed = "Anmeldung fehlgeschlagen"
+fm_login_again = "Der Server verlangt eine neue Anmeldung"
+fm_retry = "R drücken, um es erneut zu versuchen"
+fm_loading = "lade…"
+fm_marked = "markiert: {}, {}"
+fm_marks_hidden = "nicht sichtbar: {}"
+fm_goto = "Pfad öffnen"
+fm_goto_hint = "Absolut, relativ zu diesem Ordner oder ~"
 
 # status messages
 st_reload_failed = "Neuladen fehlgeschlagen: {}"

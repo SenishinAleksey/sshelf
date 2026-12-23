@@ -11,6 +11,7 @@ host = ["ホスト"]
 match = ["件一致"]
 file = ["ファイル"]
 tunnel = ["トンネル"]
+item = ["項目"]
 
 [strings]
 
@@ -18,6 +19,8 @@ tunnel = ["トンネル"]
 top_summary = " · {} · 並び {} {}"
 readonly_badge = " 読み取り専用 "
 sort_name = "名前"
+sort_size = "サイズ"
+sort_date = "日時"
 sort_recent = "最近"
 sort_frequent = "頻度"
 
@@ -92,6 +95,13 @@ h_tags = "タグ"
 h_group = "グループ"
 h_tunnel = "トンネル"
 h_files = "転送"
+h_open = "開く"
+h_panel = "パネル"
+h_mark = "マーク"
+h_hidden = "隠し"
+h_sort = "並び替え"
+h_path = "パス"
+h_refresh = "更新"
 h_keys = "鍵"
 h_help = "ヘルプ"
 h_quit = "終了"
@@ -159,8 +169,32 @@ hk_theme = "次のテーマ"
 hk_copy = "ssh コマンドをコピー"
 hk_tunnel = "トンネル開始 (ポート転送)"
 hk_tunnels = "トンネル一覧"
+hk_files = "ファイルマネージャー"
 hk_keys = "鍵: copy-id、生成、割当"
 hk_quit = "終了"
+
+# file manager
+fm_help_title = "ファイル · Esc でヘルプを閉じる"
+hf_open = "フォルダーを開く"
+hf_up = "上のフォルダーへ"
+hf_panel = "もう一方のパネル"
+hf_mark = "マークして下へ"
+hf_invert = "マークを反転"
+hf_filter = "名前で絞込"
+hf_hidden = "隠しファイルの表示 / 非表示"
+hf_goto = "パスを開く"
+hf_refresh = "両パネルを更新・再接続"
+hf_mouse = "クリックで選択、ダブルで開く、ホイールでスクロール"
+hf_esc = "絞込、マークの順に消去し、最後に閉じる"
+fm_connecting = "接続中…"
+fm_login_failed = "ログイン失敗"
+fm_login_again = "サーバーが再ログインを求めています"
+fm_retry = "R で再試行"
+fm_loading = "読込中…"
+fm_marked = "マーク: {}、{}"
+fm_marks_hidden = "非表示: {}"
+fm_goto = "パスを開く"
+fm_goto_hint = "絶対パス、このフォルダーからの相対パス、または ~"
 
 # status messages
 st_reload_failed = "再読込に失敗: {}"

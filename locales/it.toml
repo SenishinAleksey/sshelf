@@ -11,6 +11,7 @@ host = ["host", "host"]
 match = ["risultato", "risultati"]
 file = ["file", "file"]
 tunnel = ["tunnel", "tunnel"]
+item = ["elemento", "elementi"]
 
 [strings]
 
@@ -18,6 +19,8 @@ tunnel = ["tunnel", "tunnel"]
 top_summary = " · {} · ordina {} {}"
 readonly_badge = " SOLA LETTURA "
 sort_name = "nome"
+sort_size = "dimensione"
+sort_date = "data"
 sort_recent = "recenti"
 sort_frequent = "frequenti"
 
@@ -92,6 +95,13 @@ h_tags = "tag"
 h_group = "gruppo"
 h_tunnel = "tunnel"
 h_files = "file"
+h_open = "apri"
+h_panel = "pannello"
+h_mark = "segna"
+h_hidden = "nascosti"
+h_sort = "ordina"
+h_path = "vai a"
+h_refresh = "aggiorna"
 h_keys = "chiavi"
 h_help = "aiuto"
 h_quit = "esci"
@@ -159,8 +169,32 @@ hk_theme = "tema successivo"
 hk_copy = "copia comando ssh"
 hk_tunnel = "avvia tunnel (port forward)"
 hk_tunnels = "pannello tunnel"
+hk_files = "gestore file"
 hk_keys = "chiavi: copy-id, genera, assegna"
 hk_quit = "esci"
+
+# file manager
+fm_help_title = "File · Esc per chiudere l'aiuto"
+hf_open = "apri cartella"
+hf_up = "cartella superiore"
+hf_panel = "altro pannello"
+hf_mark = "segna e scendi"
+hf_invert = "inverti segni"
+hf_filter = "filtra per nome"
+hf_hidden = "mostra / nascondi file nascosti"
+hf_goto = "apri un percorso"
+hf_refresh = "aggiorna entrambi i pannelli, riconnetti"
+hf_mouse = "clic seleziona, doppio clic apre, rotella scorre"
+hf_esc = "pulisci filtro, poi segni, poi chiudi"
+fm_connecting = "connessione…"
+fm_login_failed = "Accesso non riuscito"
+fm_login_again = "Il server chiede di accedere di nuovo"
+fm_retry = "Premi R per riprovare"
+fm_loading = "caricamento…"
+fm_marked = "segnati: {}, {}"
+fm_marks_hidden = "non visibili: {}"
+fm_goto = "Apri un percorso"
+fm_goto_hint = "Assoluto, relativo a questa cartella o ~"
 
 # status messages
 st_reload_failed = "Ricaricamento fallito: {}"

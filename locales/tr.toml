@@ -11,6 +11,7 @@ host = ["sunucu"]
 match = ["eşleşme"]
 file = ["dosya"]
 tunnel = ["tünel"]
+item = ["öğe"]
 
 [strings]
 
@@ -18,6 +19,8 @@ tunnel = ["tünel"]
 top_summary = " · {} · sıralama {} {}"
 readonly_badge = " SALT OKUNUR "
 sort_name = "ad"
+sort_size = "boyut"
+sort_date = "tarih"
 sort_recent = "son"
 sort_frequent = "sık"
 
@@ -92,6 +95,13 @@ h_tags = "etiket"
 h_group = "grup"
 h_tunnel = "tünel"
 h_files = "dosyalar"
+h_open = "aç"
+h_panel = "panel"
+h_mark = "işaretle"
+h_hidden = "gizli"
+h_sort = "sırala"
+h_path = "yola git"
+h_refresh = "yenile"
 h_keys = "anahtarlar"
 h_help = "yardım"
 h_quit = "çık"
@@ -159,8 +169,32 @@ hk_theme = "sonraki tema"
 hk_copy = "ssh komutunu kopyala"
 hk_tunnel = "tünel başlat (port yönlendirme)"
 hk_tunnels = "tünel paneli"
+hk_files = "dosya yöneticisi"
 hk_keys = "anahtarlar: copy-id, oluştur, ata"
 hk_quit = "çık"
+
+# file manager
+fm_help_title = "Dosyalar · yardımı kapatmak için Esc"
+hf_open = "klasörü aç"
+hf_up = "üst klasör"
+hf_panel = "diğer panel"
+hf_mark = "işaretle ve aşağı in"
+hf_invert = "işaretleri ters çevir"
+hf_filter = "ada göre filtrele"
+hf_hidden = "gizli dosyaları göster / gizle"
+hf_goto = "yol aç"
+hf_refresh = "iki paneli de yenile, yeniden bağlan"
+hf_mouse = "tıkla seç, çift tıkla aç, tekerlekle kaydır"
+hf_esc = "önce filtreyi, sonra işaretleri temizle, sonra kapat"
+fm_connecting = "bağlanıyor…"
+fm_login_failed = "Oturum açılamadı"
+fm_login_again = "Sunucu yeniden oturum açılmasını istiyor"
+fm_retry = "Yeniden denemek için R'ye basın"
+fm_loading = "yükleniyor…"
+fm_marked = "işaretli: {}, {}"
+fm_marks_hidden = "görünmeyen: {}"
+fm_goto = "Yol aç"
+fm_goto_hint = "Tam yol, bu klasöre göre yol veya ~"
 
 # status messages
 st_reload_failed = "Yeniden yükleme başarısız: {}"
