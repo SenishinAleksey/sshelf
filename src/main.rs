@@ -11,6 +11,7 @@ mod meta;
 mod paths;
 mod probe;
 mod settings;
+mod sftp;
 mod sshconfig;
 mod theme;
 mod tmux;
