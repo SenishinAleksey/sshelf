@@ -2,6 +2,7 @@
 mod i18n;
 mod app;
 mod backup;
+mod files;
 mod form;
 mod input;
 mod keys;

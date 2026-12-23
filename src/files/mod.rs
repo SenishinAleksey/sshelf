@@ -1,0 +1,7 @@
+//! The file manager: local and server filesystems behind one `Fs` trait.
+// Nothing here is reachable from `App` yet.
+#![allow(dead_code)]
+
+pub mod fs;
+pub mod local;
+pub mod path;
