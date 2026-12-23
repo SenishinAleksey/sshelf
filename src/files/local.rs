@@ -154,14 +154,24 @@ impl FileWriter for LocalWriter {
     }
 }
 
+/// A file in the place of a folder means that the folder is gone, as SFTP servers
+/// report it.
+fn no_folder(e: io::Error) -> FsError {
+    match e.kind() {
+        io::ErrorKind::NotADirectory => FsError::NotFound,
+        _ => e.into(),
+    }
+}
+
 impl Fs for LocalFs {
     fn realpath(&mut self, p: &FsPath) -> Result<FsPath, FsError> {
-        Ok(from_std(&fs::canonicalize(to_std(p)?)?))
+        let path = fs::canonicalize(to_std(p)?).map_err(no_folder)?;
+        Ok(from_std(&path))
     }
 
     fn list(&mut self, p: &FsPath) -> Result<Vec<Entry>, FsError> {
         let mut entries = Vec::new();
-        for item in fs::read_dir(to_std(p)?)? {
+        for item in fs::read_dir(to_std(p)?).map_err(no_folder)? {
             let item = item?;
             let meta = match item.metadata() {
                 Ok(m) => meta(&m),

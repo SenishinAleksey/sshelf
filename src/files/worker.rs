@@ -19,6 +19,7 @@ const MAX_ERRORS: usize = 100;
 
 const BAD_NAME: &str = "invalid file name";
 const NOT_EMPTY: &str = "the folder is not empty";
+const CHANGED: &str = "changed since the folder was listed";
 const MOVED: &str = "the folder was replaced by something else";
 
 pub enum Cmd {
@@ -41,14 +42,18 @@ pub enum Cmd {
         from: Vec<u8>,
         to: Vec<u8>,
     },
+    /// Paths as for `Delete`.
     Count {
-        paths: Vec<FsPath>,
+        paths: Vec<(FsPath, bool)>,
         cancel: Arc<AtomicBool>,
     },
     /// Deletes for good, with everything inside; of a link, only the link. The
-    /// folder that a path is in must be given as `Listing` does, without links.
+    /// folder that a path is in must be given as `Listing` does, without links. With
+    /// each path goes whether it was shown as a folder; a link to one is not. If that
+    /// has changed since, the path is an error and nothing in it is touched. Folders
+    /// are deleted last.
     Delete {
-        paths: Vec<FsPath>,
+        paths: Vec<(FsPath, bool)>,
         cancel: Arc<AtomicBool>,
     },
 }
@@ -238,6 +243,7 @@ fn execute(fs: &mut dyn Fs, command: Cmd, start: &FsPath, out: &dyn Fn(Reply)) -
             fs,
             cancel: &cancel,
             out,
+            checked: None,
             done: 0,
             errors: Vec::new(),
             told: None,
@@ -279,25 +285,40 @@ fn check_in_place(fs: &mut dyn Fs, folder: &FsPath) -> Result<(), FsError> {
     }
 }
 
-/// The path of something to be deleted, without a slash at the end, which would
-/// make the system follow a link.
-fn locate(fs: &mut dyn Fs, path: &FsPath) -> Result<FsPath, FsError> {
+/// The path of a chosen object, without a slash at the end, which would make the
+/// system follow a link. Fails if it is no longer what the user has seen. `checked`
+/// is the last folder that was found in its place: it is not checked again.
+fn locate(
+    fs: &mut dyn Fs,
+    (path, is_folder): &(FsPath, bool),
+    checked: &mut Option<FsPath>,
+) -> Result<FsPath, FsError> {
     let name = path.file_name();
     check(name)?;
     let folder = path.parent().ok_or_else(|| other(BAD_NAME))?;
-    check_in_place(fs, &folder)?;
-    Ok(folder.join(name))
+    let path = folder.join(name);
+    if checked.as_ref() != Some(&folder) {
+        check_in_place(fs, &folder)?;
+        *checked = Some(folder);
+    }
+    match (fs.lstat(&path)?.kind == Kind::Dir) == *is_folder {
+        true => Ok(path),
+        false => Err(other(CHANGED)),
+    }
 }
 
 /// Counts what `Deletion` would delete. What cannot be looked into counts as one.
-fn count(fs: &mut dyn Fs, paths: &[FsPath], cancel: &AtomicBool) -> Result<u64, FsError> {
+fn count(fs: &mut dyn Fs, chosen: &[(FsPath, bool)], cancel: &AtomicBool) -> Result<u64, FsError> {
     let mut total = 0;
+    let mut checked = None;
     let mut folders = Vec::new();
-    for path in paths {
+    for object in chosen {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FsError::Cancelled);
+        }
         total += 1;
-        let located = locate(fs, path);
-        match located.and_then(|p| Ok((fs.lstat(&p)?.kind, p))) {
-            Ok((Kind::Dir, p)) => folders.push(p),
+        match locate(fs, object, &mut checked) {
+            Ok(path) if object.1 => folders.push(path),
             Err(e @ FsError::Disconnected(_)) => return Err(e),
             _ => {}
         }
@@ -334,8 +355,9 @@ struct Folder {
 }
 
 /// Other programs may change the tree meanwhile. Each folder is checked once, when
-/// it is entered: a link that has taken its place by then is not followed. If that
-/// happens later, while its own files are being deleted, files with the remaining
+/// it is entered: a link that has taken its place by then is not followed. The folder
+/// that the chosen objects are in is checked at the start. If a link takes the place
+/// later, while the files right inside are being deleted, files with the remaining
 /// names are removed where the link leads. SFTP has only paths, so checking before
 /// each file would make this less likely, not impossible, and cost three times as
 /// many requests.
@@ -343,6 +365,8 @@ struct Deletion<'a> {
     fs: &'a mut dyn Fs,
     cancel: &'a AtomicBool,
     out: &'a dyn Fn(Reply),
+    /// For `locate`.
+    checked: Option<FsPath>,
     done: u64,
     errors: Vec<(FsPath, FsError)>,
     /// When the last `Deleting` was sent.
@@ -350,8 +374,10 @@ struct Deletion<'a> {
 }
 
 impl Deletion<'_> {
-    fn run(mut self, paths: Vec<FsPath>) -> Reply {
-        let stopped = paths.into_iter().try_for_each(|p| self.delete(p));
+    fn run(mut self, mut chosen: Vec<(FsPath, bool)>) -> Reply {
+        // Folders last, as in `enter`: deleting one may take long.
+        chosen.sort_by_key(|(_, is_folder)| *is_folder);
+        let stopped = chosen.into_iter().try_for_each(|c| self.delete(c));
         Reply::Deleted {
             done: self.done,
             errors: self.errors,
@@ -361,12 +387,12 @@ impl Deletion<'_> {
 
     /// Deletes one of the chosen objects, from the bottom up. Not recursive: the
     /// depth is up to the server, the stack of the thread is not.
-    fn delete(&mut self, chosen: FsPath) -> Result<(), Stop> {
+    fn delete(&mut self, chosen: (FsPath, bool)) -> Result<(), Stop> {
         self.check_cancel()?;
         let mut open: Vec<Folder> = Vec::new();
         match self.start(&chosen) {
             Ok(folder) => open.extend(folder),
-            Err(e) => self.failed(chosen, e)?,
+            Err(e) => self.failed(chosen.0, e)?,
         }
         while let Some(folder) = open.last_mut() {
             self.check_cancel()?;
@@ -400,12 +426,11 @@ impl Deletion<'_> {
         Ok(())
     }
 
-    /// The kind of a chosen object may be out of date, so it is looked up.
-    fn start(&mut self, chosen: &FsPath) -> Result<Option<Folder>, FsError> {
-        let path = locate(self.fs, chosen)?;
-        match self.fs.lstat(&path)?.kind {
-            Kind::Dir => self.enter(path).map(Some),
-            _ => self.remove(&path).map(|()| None),
+    fn start(&mut self, chosen: &(FsPath, bool)) -> Result<Option<Folder>, FsError> {
+        let path = locate(self.fs, chosen, &mut self.checked)?;
+        match chosen.1 {
+            true => self.enter(path).map(Some),
+            false => self.remove(&path).map(|()| None),
         }
     }
 
@@ -419,7 +444,9 @@ impl Deletion<'_> {
     fn enter(&mut self, path: FsPath) -> Result<Folder, FsError> {
         let (entries, obstacle) = match self.fs.list(&path) {
             Ok(entries) => (entries, None),
-            Err(e @ (FsError::Disconnected(_) | FsError::NotFound)) => return Err(e),
+            Err(e @ FsError::Disconnected(_)) => return Err(e),
+            // Gone, or something else now: `lstat` tells.
+            Err(FsError::NotFound) => (Vec::new(), None),
             // It may be empty, and then it can be removed all the same.
             Err(e) => (Vec::new(), Some(e)),
         };
@@ -570,6 +597,15 @@ mod tests {
             paths.iter().map(|p| self.at(p)).collect()
         }
 
+        /// As a pane that has just been refreshed would give them.
+        fn chosen(&self, paths: &[&str]) -> Vec<(FsPath, bool)> {
+            let is_folder = |path: &str| {
+                let path = std_path(&self.at(path.trim_end_matches('/')));
+                path.symlink_metadata().is_ok_and(|m| m.is_dir())
+            };
+            paths.iter().map(|p| (self.at(p), is_folder(p))).collect()
+        }
+
         /// Creates files, and folders for names that end with a slash.
         fn make(&self, paths: &[&str]) {
             for path in paths {
@@ -627,7 +663,7 @@ mod tests {
 
         fn count(&self, paths: &[&str]) -> u64 {
             self.worker.send(Cmd::Count {
-                paths: self.paths(paths),
+                paths: self.chosen(paths),
                 cancel: Arc::default(),
             });
             match self.reply() {
@@ -636,7 +672,7 @@ mod tests {
             }
         }
 
-        fn delete_paths(&self, paths: Vec<FsPath>) -> Outcome {
+        fn delete_paths(&self, paths: Vec<(FsPath, bool)>) -> Outcome {
             self.worker.send(Cmd::Delete {
                 paths,
                 cancel: Arc::default(),
@@ -655,7 +691,7 @@ mod tests {
         }
 
         fn delete(&self, paths: &[&str]) -> Outcome {
-            self.delete_paths(self.paths(paths))
+            self.delete_paths(self.chosen(paths))
         }
     }
 
@@ -724,6 +760,37 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn folder_that_became_a_file_opens_parent() {
+        for b in benches() {
+            b.make(&["a/file"]);
+            for gone in ["a/file", "a/file/deeper"] {
+                b.worker.send(list(1, Some(b.at(gone)), true));
+                match b.reply() {
+                    Reply::Listing { path, .. } => assert_eq!(path, b.at("a")),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Listing it says "not found", but something is still there.
+    #[test]
+    fn folder_that_became_a_file_is_not_deleted() {
+        let b = bench();
+        b.make(&["dir/sub/x"]);
+        let sub = b.at("dir/sub");
+        b.faults().before_list = Some(Box::new(move |p| {
+            if *p == sub {
+                std::fs::remove_dir_all(std_path(p)).unwrap();
+                std::fs::write(std_path(p), "x").unwrap();
+            }
+        }));
+        let (done, errors, _) = b.delete(&["dir"]);
+        assert_eq!((done, failed(errors)), (0, b.paths(&["dir/sub", "dir"])));
+        assert!(b.exists("dir/sub"));
     }
 
     #[test]
@@ -851,7 +918,8 @@ mod tests {
         b.faults().disconnected = true;
         let bad = ["/", "//", "", ".", "..", "/a/.", "/a/..", "/a/../", "name"];
         let paths = bad.map(|p| FsPath(p.as_bytes().to_vec())).to_vec();
-        let (done, errors, cancelled) = b.delete_paths(paths.clone());
+        let (done, errors, cancelled) =
+            b.delete_paths(paths.iter().map(|p| (p.clone(), true)).collect());
         assert_eq!((done, cancelled), (0, false));
         assert!(errors.iter().all(|(_, e)| matches!(e, FsError::Other(_))));
         assert_eq!(failed(errors), paths);
@@ -935,6 +1003,100 @@ mod tests {
     }
 
     #[test]
+    fn chosen_files_share_the_check_of_their_folder() {
+        let b = bench();
+        b.make(&["a", "b", "c", "dir/x"]);
+        let chosen = ["dir", "a", "b", "c"];
+        assert_eq!(b.count(&chosen), 5);
+        // One realpath, an lstat each, and a list.
+        assert_eq!(b.faults().calls, 1 + 4 + 1);
+        b.faults().calls = 0;
+        assert_eq!(b.delete(&chosen), (5, vec![], false));
+        assert_eq!(b.faults().calls, 1 + 4 + 4 + 4);
+    }
+
+    /// The folder is checked before the files, not again after a chosen folder that
+    /// may have taken long, so the files must not wait for that one.
+    #[test]
+    fn chosen_files_are_deleted_before_folders() {
+        let b = bench();
+        b.make(&["in/dir/x", "in/file", "outside/dir/x", "outside/file"]);
+        let mut swap = b.swap("in");
+        b.faults().after_remove = Some(Box::new(move |_| swap()));
+        let (done, errors, _) = b.delete(&["in/dir", "in/file"]);
+        assert_eq!((done, failed(errors)), (1, b.paths(&["in/dir"])));
+        assert!(b.exists("outside/file") && b.exists("outside/dir/x"));
+        assert!(!b.exists("aside/file") && b.exists("aside/dir/x"));
+    }
+
+    #[test]
+    fn chosen_object_of_another_kind_is_refused() {
+        let b = bench();
+        b.make(&["was_file/keep", "was_folder", "outside/keep", "file"]);
+        b.link("outside", "was_folder_too");
+        let paths = vec![
+            (b.at("was_file"), false),
+            (b.at("was_folder"), true),
+            (b.at("was_folder_too"), true),
+            (b.at("file"), false),
+        ];
+        b.worker.send(Cmd::Count {
+            paths: paths.clone(),
+            cancel: Arc::default(),
+        });
+        assert!(matches!(b.reply(), Reply::Counted(4)));
+        let (done, errors, cancelled) = b.delete_paths(paths);
+        assert_eq!((done, cancelled), (1, false));
+        assert!(errors.iter().all(|(_, e)| matches!(e, FsError::Other(_))));
+        let refused = ["was_file", "was_folder", "was_folder_too"];
+        assert_eq!(failed(errors), b.paths(&refused));
+        assert!(b.exists("was_file/keep") && b.exists("outside/keep"));
+        assert!(b.exists("was_folder") && b.exists("was_folder_too"));
+    }
+
+    #[test]
+    fn cancel_is_noticed_at_every_chosen_file() {
+        let b = bench();
+        b.make(&["a", "b", "c"]);
+        let paths = b.chosen(&["a", "b", "c"]);
+        let cancel = Arc::new(AtomicBool::new(true));
+        b.worker.send(Cmd::Count {
+            paths: paths.clone(),
+            cancel: cancel.clone(),
+        });
+        assert!(matches!(b.reply(), Reply::OpFailed(FsError::Cancelled)));
+        b.worker.send(Cmd::Delete { paths, cancel });
+        assert!(matches!(
+            b.reply(),
+            Reply::Deleted {
+                done: 0,
+                cancelled: true,
+                ..
+            }
+        ));
+        assert_eq!(b.faults().calls, 0);
+
+        // Between two of them.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        b.faults().after_remove = Some(Box::new(move |_| stop.store(true, Ordering::Relaxed)));
+        b.worker.send(Cmd::Delete {
+            paths: b.chosen(&["a", "b", "c"]),
+            cancel,
+        });
+        assert!(matches!(b.reply(), Reply::Deleting { done: 1 }));
+        assert!(matches!(
+            b.reply(),
+            Reply::Deleted {
+                done: 1,
+                cancelled: true,
+                ..
+            }
+        ));
+        assert!(b.exists("b") && b.exists("c"));
+    }
+
+    #[test]
     fn delete_continues_after_error() {
         let b = bench();
         b.make(&["dir/a", "dir/sub/locked", "dir/sub/z", "dir/z", "other/a"]);
@@ -945,10 +1107,10 @@ mod tests {
         assert_eq!(
             errors,
             [
+                (b.at("missing"), FsError::NotFound),
                 (b.at("dir/sub/locked"), FsError::Denied),
                 (b.at("dir/sub"), not_empty()),
                 (b.at("dir"), not_empty()),
-                (b.at("missing"), FsError::NotFound),
             ]
         );
         assert!(b.exists("dir/sub/locked") && !b.exists("dir/sub/z") && !b.exists("other"));
@@ -980,13 +1142,13 @@ mod tests {
     fn disconnect_is_reported_past_the_cap() {
         let b = bench();
         b.make_many("dir", MAX_ERRORS + 5);
-        b.make(&["last"]);
+        b.make(&["last/x"]);
         b.faults().deny_remove = Some(Vec::new());
         b.faults().lose_after_removals = Some(MAX_ERRORS as u32 + 5);
         let (_, errors, _) = b.delete(&["dir", "last"]);
         assert_eq!(errors.len(), MAX_ERRORS);
         let (path, error) = errors.last().unwrap();
-        assert_eq!(*path, b.at("last"));
+        assert_eq!(*path, b.at("last/x"));
         assert!(matches!(error, FsError::Disconnected(_)));
     }
 
@@ -1008,7 +1170,7 @@ mod tests {
             }
             let _ = tx.send(r);
         });
-        let paths = vec![root.join(b"dir")];
+        let paths = vec![(root.join(b"dir"), true)];
         worker.send(Cmd::Delete { paths, cancel });
         let first = rx.recv_timeout(LIMIT).unwrap();
         assert!(matches!(first, Reply::Deleting { done: 1 }));
@@ -1033,7 +1195,7 @@ mod tests {
         b.make_many("dir", 300);
         let start = Instant::now();
         b.worker.send(Cmd::Delete {
-            paths: b.paths(&["dir"]),
+            paths: b.chosen(&["dir"]),
             cancel: Arc::default(),
         });
         let mut updates = 0;
@@ -1074,7 +1236,7 @@ mod tests {
         b.make(&["dir/a"]);
         let count = |cancelled| {
             b.worker.send(Cmd::Count {
-                paths: b.paths(&["dir"]),
+                paths: b.chosen(&["dir"]),
                 cancel: Arc::new(AtomicBool::new(cancelled)),
             });
             b.refused()
@@ -1118,11 +1280,11 @@ mod tests {
         let worker = Worker::spawn(open, None, move |r| drop(tx.send(r)));
         let running = Arc::new(AtomicBool::new(false));
         worker.send(Cmd::Delete {
-            paths: vec![root.join(b"one"), root.join(b"two")],
+            paths: vec![(root.join(b"one"), false), (root.join(b"two"), false)],
             cancel: running.clone(),
         });
         worker.send(Cmd::Delete {
-            paths: vec![root.join(b"next")],
+            paths: vec![(root.join(b"next"), false)],
             cancel: Arc::default(),
         });
         is_removed.recv_timeout(LIMIT).unwrap();

@@ -215,12 +215,14 @@ impl Pane {
         self.go_to(current.as_deref().into_iter());
     }
 
-    /// To the first of the names that is visible, or else the same row.
+    /// To the first of the names that is visible, or else the same row. After any
+    /// change of `order`: brings `cursor` and `offset` back into range.
     fn go_to<'a>(&mut self, mut names: impl Iterator<Item = &'a [u8]>) {
         match names.find_map(|n| self.visible().position(|e| e.name == n)) {
             Some(i) => self.cursor = self.above() + i,
             None => self.move_by(0),
         }
+        self.offset = self.offset.min(self.cursor);
     }
 
     fn rebuild(&mut self) {
@@ -443,6 +445,35 @@ mod tests {
         pane.invert_marks();
         pane.set_filter(String::new());
         assert_eq!(targets(&pane), ["a", "b"]);
+    }
+
+    #[test]
+    fn offset_stays_in_range() {
+        let names: Vec<String> = (0..100).map(|i| format!("{i:03}")).collect();
+        let names: Vec<&str> = names.iter().map(|n| &**n).collect();
+        let scrolled = || {
+            let mut pane = pane(files(&names));
+            (pane.cursor, pane.offset) = (95, 80);
+            pane
+        };
+        let fits = |pane: &Pane| pane.offset <= pane.cursor && pane.cursor < pane.len();
+
+        let mut pane = scrolled();
+        pane.set_filter("09".into());
+        assert!(fits(&pane), "filter: {} {}", pane.offset, pane.cursor);
+        let mut pane = scrolled();
+        pane.set_reverse(true);
+        assert!(fits(&pane), "order: {} {}", pane.offset, pane.cursor);
+        let mut pane = scrolled();
+        pane.set_listing(p("/work"), files(&names[..5]), None);
+        assert!(fits(&pane), "refresh: {} {}", pane.offset, pane.cursor);
+        // It does not move without need.
+        let mut pane = scrolled();
+        pane.set_listing(p("/work"), files(&names), None);
+        assert_eq!((pane.cursor, pane.offset), (95, 80));
+        // Nothing at all to show.
+        pane.set_listing(p("/"), Vec::new(), None);
+        assert_eq!((pane.cursor, pane.offset, pane.len()), (0, 0, 0));
     }
 
     #[test]
