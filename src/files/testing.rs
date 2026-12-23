@@ -6,6 +6,9 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Does what other programs do while a call on that path runs.
+type Hook = Box<dyn FnMut(&FsPath) + Send>;
+
 /// What goes wrong in a `FaultyFs`. By default nothing does.
 #[derive(Default)]
 pub struct Faults {
@@ -26,6 +29,12 @@ pub struct Faults {
     pub create_then_fail: bool,
     /// Files whose names end like this cannot be removed; empty means all.
     pub deny_remove: Option<Vec<u8>>,
+    /// The connection is lost instead of removing one more file.
+    pub lose_after_removals: Option<u32>,
+    /// Folders whose names end like this cannot be listed.
+    pub deny_list: Option<Vec<u8>>,
+    /// `realpath` returns what it is given, like servers that never look at the disk.
+    pub blind_realpath: bool,
     /// `set_attrs` fails with this and changes nothing.
     pub fail_attrs: Option<FsError>,
     /// Files are reported without permissions, as on Windows.
@@ -36,6 +45,10 @@ pub struct Faults {
     /// programs do at that moment. Must not use this filesystem.
     pub before_reader: Option<Box<dyn FnMut() + Send>>,
     pub before_rename: Option<Box<dyn FnMut() + Send>>,
+    /// Called before a folder is listed and after a file is removed. Must not use
+    /// this filesystem.
+    pub before_list: Option<Hook>,
+    pub after_remove: Option<Hook>,
     /// Set by a fault, or by a test to lose the connection right away.
     pub disconnected: bool,
     /// How many calls were made after that.
@@ -156,12 +169,22 @@ impl FileWriter for FaultyWriter<'_> {
 
 impl Fs for FaultyFs {
     fn realpath(&mut self, p: &FsPath) -> Result<FsPath, FsError> {
-        self.alive()?;
+        if self.enter()?.blind_realpath {
+            return Ok(p.clone());
+        }
         self.inner.realpath(p)
     }
 
     fn list(&mut self, p: &FsPath) -> Result<Vec<Entry>, FsError> {
-        self.alive()?;
+        let mut faults = self.enter()?;
+        if let Some(hook) = &mut faults.before_list {
+            hook(p);
+        }
+        let denied = faults.deny_list.clone();
+        drop(faults);
+        if denied.is_some_and(|end| p.0.ends_with(&end)) {
+            return Err(FsError::Denied);
+        }
         self.inner.list(p)
     }
 
@@ -188,11 +211,25 @@ impl Fs for FaultyFs {
     }
 
     fn remove(&mut self, p: &FsPath) -> Result<(), FsError> {
-        let denied = self.enter()?.deny_remove.clone();
+        let mut faults = self.enter()?;
+        match &mut faults.lose_after_removals {
+            Some(0) => {
+                faults.disconnected = true;
+                return Err(gone());
+            }
+            Some(left) => *left -= 1,
+            None => {}
+        }
+        let denied = faults.deny_remove.clone();
+        drop(faults);
         if denied.is_some_and(|end| p.0.ends_with(&end)) {
             return Err(FsError::Denied);
         }
-        self.inner.remove(p)
+        self.inner.remove(p)?;
+        if let Some(hook) = &mut self.faults().after_remove {
+            hook(p);
+        }
+        Ok(())
     }
 
     fn rename_new(&mut self, from: &FsPath, to: &FsPath) -> Result<(), FsError> {
