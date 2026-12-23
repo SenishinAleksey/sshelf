@@ -43,6 +43,23 @@ const ATTR_PERMISSIONS: u32 = 0x4;
 const ATTR_ACMODTIME: u32 = 0x8;
 const ATTR_EXTENDED: u32 = 0x8000_0000;
 
+// Flags of `Request::Open`.
+pub const OPEN_READ: u32 = 0x1;
+pub const OPEN_WRITE: u32 = 0x2;
+pub const OPEN_CREAT: u32 = 0x8;
+pub const OPEN_TRUNC: u32 = 0x10;
+/// Fail if the name is taken.
+pub const OPEN_EXCL: u32 = 0x20;
+
+// Codes of `Response::Status`.
+pub const OK: u32 = 0;
+pub const EOF: u32 = 1;
+pub const NO_SUCH_FILE: u32 = 2;
+pub const PERMISSION_DENIED: u32 = 3;
+pub const FAILURE: u32 = 4;
+pub const NO_CONNECTION: u32 = 6;
+pub const CONNECTION_LOST: u32 = 7;
+
 /// File attributes; a server may leave any of them out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attrs {

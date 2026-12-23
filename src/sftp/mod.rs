@@ -3,4 +3,5 @@
 // Nothing is wired into the app yet.
 #![allow(dead_code)]
 
+pub mod client;
 mod proto;
