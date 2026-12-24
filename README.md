@@ -34,8 +34,13 @@ tracker asked for most.
 - **Tunnels.** Start `-L/-R/-D` forwards, or a host's configured forwards, in
   the background. A panel shows each tunnel's status and log and lets you stop
   it.
-- **Files.** Run scp up or down with path completion, open an sftp shell, or
-  copy a ready-made scp/sshfs command.
+- **File manager.** Your files and the server's side by side, over SFTP. Files
+  and folders are copied in the background, through a queue with progress and
+  questions, while you browse, use other hosts or work in an ssh session.
+  Rename, delete and create folders on both sides. See
+  [File manager](#file-manager).
+- **scp and sshfs.** Run scp up or down with path completion, open an sftp shell,
+  or copy a ready-made scp/sshfs command.
 - **Keys.** `ssh-copy-id` a key to a host, generate an ed25519 key, assign a key
   to a host (`IdentityFile` + `IdentitiesOnly`), or copy a public key.
 - **Extras.** Interface in 12 languages (follows the system locale), read-only mode, a custom config path, XDG paths, three themes,
@@ -68,11 +73,71 @@ Press `?` inside sshelf for all keys. The common ones:
 | `a` `e` `C` `d` | add, edit, clone, delete | `p` `t` `m` `n` | pin, tags, group, note |
 | `s` `S` | sort / reverse | `g` `r` | check host / reload all |
 | `c` | copy ssh command | `f` `F` | start tunnel / tunnels panel |
-| `x` | scp, sftp, sshfs | `K` | keys |
+| `x` | file manager | `Q` | queue of copies |
+| `X` | scp, sftp, sshfs | `K` | keys |
 | `i` | import known_hosts | `T` | theme |
 
 In forms: `Tab`/`↑↓` move between fields, `Ctrl+←/→` switch tabs, `Ctrl+S`
 saves, `Esc` cancels.
+
+## File manager
+
+`x` on a host opens two panels: this computer on the left, the server on the
+right. In a window narrower than 50 columns only the active one is shown. It
+connects with the same config, keys, agent and jump hosts as `Enter`.
+
+| Key | Action | Key | Action |
+|---|---|---|---|
+| `Tab` | other panel | `c` | copy to the other panel's folder |
+| `Enter` `→` `l` | open folder | `r` | rename |
+| `Backspace` `←` `h` | folder above | `n` | new folder |
+| `Space` `*` | mark / invert marks | `d` `Delete` | delete |
+| `/` | filter by name | `g` | go to a path |
+| `.` | show hidden files | `R` | refresh, reconnect |
+| `s` `S` | sort / reverse | `Q` | queue |
+| `Esc` | clear filter, then marks, then close | `q` | close |
+
+`c` and `d` work on the marked files, or on the one under the cursor if nothing
+is marked.
+
+**The queue** (`Q`, also from the host list) goes on when you close the file
+manager or open an ssh session. Nothing is replaced without asking: a file whose
+name is taken waits for your answer while the others are copied. The old version
+stays whole until the new one is complete. If it can only be written over, sshelf
+asks first and warns you.
+
+| Key | Action | Key | Action |
+|---|---|---|---|
+| `Enter` | answer the question | `r` | retry after an error or a cancel |
+| `d` `Delete` | cancel this file | `C` | clear finished |
+| `D` | cancel everything | `Esc` `q` | close |
+
+After a lost connection, `r` on one file retries all that failed with it. A file
+starts again from the beginning.
+
+Good to know:
+
+- **Deleting is permanent.** There is no trash on either side. sshelf counts what
+  is inside and asks first.
+- **Passwords.** If the server wants a password, a second factor or a host key
+  confirmation, sshelf steps aside and ssh asks in the terminal. On Windows the
+  file manager works with keys and an agent only.
+- **`--readonly` protects only the ssh config.** Files can still be copied,
+  renamed and deleted.
+- **Links.** A link to a file is copied as the file. Inside a folder, links to
+  folders, broken links and special files such as sockets are skipped and listed
+  in the queue. A link to a folder that you choose yourself is copied as a
+  folder. Deleting a link never touches what it leads to.
+- **Owner and group are not kept.** A new file gets the permissions and the time
+  of the source, and a replaced one keeps its own permissions.
+- **Versions are compared by size and time.** Before replacing a file, sshelf
+  checks that it is still the one it asked you about. A change that keeps the
+  size and the time, to the second, is not noticed. A source that is written to
+  while it is copied can arrive as a mix of old and new.
+- **Quit with `q`.** It asks, then stops the copies and cleans up. Closing the
+  terminal window stops a copy at once, and the queue is not saved. That, or a
+  lost connection, can leave a `.sshelf-*.part` file in the target folder, which
+  you can delete.
 
 ## Language
 
