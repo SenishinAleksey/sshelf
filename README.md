@@ -28,8 +28,8 @@ in Rust.
   details show what it inherits from them, via `ssh -G`.
 - **Safe writes.** New hosts go *before* a trailing `Host *`. Writes are atomic.
   A symlinked config stays a symlink, and file permissions are preserved. You get
-  a one-time `config.sshelf-original` plus the last 10 snapshots in
-  `$XDG_STATE_HOME/sshelf/backups`. A duplicate `Host` name is flagged ⚠, since
+  a one-time `config.sshelf-original` plus the last 10 snapshots in the
+  [`backups` folder](#files). A duplicate `Host` name is flagged ⚠, since
   ssh only uses the first one.
 - **Organize.** Pins, tags, notes, nested groups (`work/prod`). You can sort by
   name, last login or login count. Fuzzy search covers name, aliases, address,
@@ -218,19 +218,21 @@ Each language is one TOML file named after its locale code: `locales/en.toml`,
 
 Files in `locales/` are built into the binary; nothing else needs changing.
 
-To try a translation without rebuilding, put the file in
-`$XDG_CONFIG_HOME/sshelf/locales/<code>.toml`. A file there also overrides
+To try a translation without rebuilding, save it as
+`<code>.toml` in the [`locales` folder](#files). A file there also overrides
 a built-in language of the same code. Missing strings fall back to English,
 and the first problem found is shown in the status bar.
 
 ## Files
 
-| Path | What |
-|---|---|
-| `$XDG_CONFIG_HOME/sshelf/config.toml` | settings (see below) |
-| `$XDG_DATA_HOME/sshelf/meta.json` | tags, groups, pins, notes, history |
-| `$XDG_STATE_HOME/sshelf/backups/` | config snapshots |
-| `$XDG_CONFIG_HOME/sshelf/locales/` | extra or overriding translations |
+| What | Linux | macOS | Windows |
+|---|---|---|---|
+| `config.toml`: settings (see below) | `~/.config/sshelf` | `~/Library/Application Support/sshelf` | `%APPDATA%\sshelf\config` |
+| `locales/`: extra or overriding translations | `~/.config/sshelf` | the same | `%APPDATA%\sshelf\config` |
+| `meta.json`: tags, groups, pins, notes, history | `~/.local/share/sshelf` | the same | `%APPDATA%\sshelf\data` |
+| `backups/`: config snapshots | `~/.local/state/sshelf` | the same | `%LOCALAPPDATA%\sshelf\data` |
+
+On Linux, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` are respected.
 
 ```toml
 theme = "dusk"              # dusk | paper | terminal
