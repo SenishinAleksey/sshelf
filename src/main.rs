@@ -1,3 +1,6 @@
+// Most tests need Unix, so elsewhere their helpers stay unused.
+#![cfg_attr(all(test, not(unix)), allow(dead_code))]
+
 #[macro_use]
 mod i18n;
 mod app;

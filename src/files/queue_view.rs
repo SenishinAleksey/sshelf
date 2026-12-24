@@ -755,17 +755,19 @@ mod tests {
         let first = temp(&b);
         assert!(first.contains(".sshelf-"));
         let bare = |s: &str| s.replace([' ', '\n'], "");
+        // A long path, as on macOS, is shortened from the left.
+        let end = bare(&first[first.len().saturating_sub(40)..]);
         let screen = draw(&mut b, 90, 24);
         assert!(screen.contains("error") && screen.contains("bro\u{fffd}[2Jken"));
         assert!(screen.contains("temporary file may be left on web-1"));
-        assert!(bare(&screen).contains(&bare(&first)), "{screen}");
+        assert!(bare(&screen).contains(&end), "{screen}");
         // Still after a retry that went well.
         *b.faults.lock().unwrap() = Default::default();
         b.queue.retry(b.view.id.unwrap());
         b.settle();
         assert_eq!(temp(&b), first);
         let screen = draw(&mut b, 90, 24);
-        assert!(screen.contains("done") && bare(&screen).contains(&bare(&first)));
+        assert!(screen.contains("done") && bare(&screen).contains(&end));
     }
 
     #[test]

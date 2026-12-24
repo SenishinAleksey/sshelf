@@ -63,15 +63,14 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
-    match perms {
-        Some(p) => fs::set_permissions(tmp.path(), p)?,
-        None => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
-            }
-        }
+    // A new config is private.
+    #[cfg(unix)]
+    let perms = perms.or_else(|| {
+        use std::os::unix::fs::PermissionsExt;
+        Some(fs::Permissions::from_mode(0o600))
+    });
+    if let Some(p) = perms {
+        fs::set_permissions(tmp.path(), p)?;
     }
     tmp.persist(&target)
         .with_context(|| format!("cannot write {}", target.display()))?;

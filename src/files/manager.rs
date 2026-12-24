@@ -2220,6 +2220,10 @@ mod tests {
         let (dir, mut m, rx) = live();
         for old in [&b"caf\xe9"[..], b"a\x1bb", "a\u{202e}b".as_bytes()] {
             let old_path = dir.path().join(std::ffi::OsStr::from_bytes(old));
+            // The disks of macOS take only UTF-8.
+            if cfg!(target_os = "macos") && std::str::from_utf8(old).is_err() {
+                continue;
+            }
             std::fs::write(&old_path, "").unwrap();
             press(&mut m, "R");
             until(&mut m, &rx, settled);
@@ -2553,9 +2557,13 @@ mod tests {
         step(&mut m, &rx);
         assert_eq!(m.local.path, root.join(b"one"));
         let screen = screen(&mut m);
-        let folder = format!("│{} ", root.display());
+        // A long path, as on macOS, is shortened from the left.
+        let folder = root.display();
+        let folder = &folder[folder.len().saturating_sub(20)..];
+        // Unlike in the titles of the panes, the border or a gap follows.
+        let named = ["  ", "│", " │"].map(|end| screen.contains(&format!("{folder}{end}")));
         assert!(
-            screen.contains(&folder) && screen.contains("│one "),
+            named.contains(&true) && screen.contains("│one "),
             "{screen}"
         );
         submit(&mut m, "new");
