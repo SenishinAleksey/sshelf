@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// The longest path of a socket. The system allows about 100 bytes, and ssh
-/// first creates it under a name 17 bytes longer.
-const MAX_SOCKET_PATH: usize = 90;
+/// The longest path of a socket. macOS allows 104 bytes with the zero at the end,
+/// others a few more, and ssh first creates it under a name 17 bytes longer.
+const MAX_SOCKET_PATH: usize = 86;
 /// How much of the end of ssh's stderr is kept.
 const MAX_STDERR: usize = 8 * 1024;
 /// How long to wait for a master, a local process, to answer.
@@ -127,6 +127,9 @@ struct State {
     /// How many `ensure` calls wait for another thread.
     #[cfg(test)]
     waiting: usize,
+    /// The next login panics when it is done.
+    #[cfg(test)]
+    crash: bool,
 }
 
 impl Host {
@@ -138,6 +141,19 @@ impl Host {
         if st.epoch == epoch {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+/// Ends `State::busy`, also when the login panics: otherwise every later one and
+/// `close` would wait for ever.
+struct Busy<'a>(&'a Host);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        // A second panic would end the program.
+        let st = self.0.state.lock();
+        st.unwrap_or_else(PoisonError::into_inner).busy = false;
+        self.0.changed.notify_all();
     }
 }
 
@@ -218,16 +234,23 @@ impl Sessions {
             return outcome.clone();
         }
         st.busy = true;
+        // Whoever waits must not take the last one for this one's if it panics.
+        st.outcome = None;
         drop(st);
+        let busy = Busy(host);
 
         let mut outcome = self.0.log_in(host, epoch);
+        #[cfg(test)]
+        if std::mem::take(&mut host.state.lock().unwrap().crash) {
+            panic!("a bug");
+        }
         let mut st = host.state.lock().unwrap();
         if st.epoch != epoch {
             outcome = Err(cancelled());
         }
-        st.busy = false;
         st.outcome = Some(outcome.clone());
-        host.changed.notify_all();
+        drop(st);
+        drop(busy);
         outcome
     }
 
@@ -503,10 +526,9 @@ impl Inner {
                 refused => refused,
             };
         }
-        result.map_err(|stderr| {
-            host.clear_socket(epoch, &path);
-            self.reason(&stderr)
-        })
+        // A socket that is there now is not ours: ssh makes one only after a login. It
+        // can be the one of a login in the terminal.
+        result.map_err(|stderr| self.reason(&stderr))
     }
 
     /// `classify`, except that a login in the terminal is of no use to channels
@@ -872,6 +894,22 @@ mod tests {
     }
 
     #[test]
+    fn socket_path_fits_on_macos() {
+        // There it may have 104 bytes with the zero at its end, and ssh adds 17.
+        const { assert!(MAX_SOCKET_PATH + 17 < 104) };
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        // The folder and the number in it add 14 and 6.
+        let with = |len: usize| {
+            let name = "d".repeat(len - 20 - root.path().as_os_str().len() - 1);
+            let path = root.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            path
+        };
+        assert!(socket_dir([with(87)]).is_none());
+        assert!(socket_dir([with(86)]).is_some());
+    }
+
+    #[test]
     fn unsuitable_socket_folders_are_passed_over() {
         let root = tempfile::tempdir().unwrap();
         let long = root.path().join("d".repeat(90));
@@ -1052,6 +1090,45 @@ mod tests {
             assert_eq!(failure(s.0.open("h")), expected);
             // A stale one would keep the terminal login from becoming a master.
             assert_eq!(socket(&s.0).exists(), check == 0);
+        }
+    }
+
+    /// The user logs in on the terminal while a login in the background is failing.
+    #[test]
+    fn failing_login_leaves_the_socket_of_another() {
+        for words in ["Permission denied (password).", "Connection refused"] {
+            let (_dir, s) = fake_ssh(&format!(
+                "{FIND_SOCKET}; case \"$*\" in *'-O check'*) exit 0;; *'-O exit'*) rm $sock;; \
+                 *) echo terminal > $sock; echo '{words}' >&2; exit 255;; esac"
+            ));
+            assert!(s.0.ensure("h").is_err());
+            let path = socket(&s.0);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "terminal\n");
+            // And that connection is the one in use now.
+            assert_eq!(s.0.ensure("h"), Ok(()));
+        }
+    }
+
+    #[test]
+    fn login_after_a_crash() {
+        let (dir, s) = fake_ssh("touch $DIR/started; while ! [ -e $DIR/go ]; do sleep 0.01; done");
+        s.0.host("h").state.lock().unwrap().crash = true;
+        let sessions = s.0.clone();
+        let crashing = std::thread::spawn(move || sessions.ensure("h"));
+        eventually("ssh runs", || dir.path().join("started").exists());
+        // One that waits for it, and one that comes later.
+        let (tx, rx) = mpsc::channel();
+        let (sessions, first) = (s.0.clone(), tx.clone());
+        std::thread::spawn(move || first.send(sessions.ensure("h")));
+        eventually("it waits", || {
+            s.0.host("h").state.lock().unwrap().waiting == 1
+        });
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        assert!(crashing.join().is_err());
+        let sessions = s.0.clone();
+        std::thread::spawn(move || tx.send(sessions.ensure("h")));
+        for _ in 0..2 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
         }
     }
 
