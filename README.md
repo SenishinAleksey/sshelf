@@ -96,6 +96,7 @@ connects with the same config, keys, agent and jump hosts as `Enter`.
 | `.` | show hidden files | `R` | refresh, reconnect |
 | `s` `S` | sort / reverse | `Q` | queue |
 | `Esc` | clear filter, then marks, then close | `q` | close |
+| `?` | all keys | | |
 
 `c` and `d` work on the marked files, or on the one under the cursor if nothing
 is marked.
@@ -104,40 +105,59 @@ is marked.
 manager or open an ssh session. Nothing is replaced without asking: a file whose
 name is taken waits for your answer while the others are copied. The old version
 stays whole until the new one is complete. If it can only be written over, sshelf
-asks first and warns you.
+asks first and warns you. A folder whose name is taken is not asked about: what is
+in it is added to the existing folder. Files are copied one at a time, whatever
+host they are for.
 
 | Key | Action | Key | Action |
 |---|---|---|---|
 | `Enter` | answer the question | `r` | retry after an error or a cancel |
-| `d` `Delete` | cancel this file | `C` | clear finished |
+| `d` `Delete` | cancel this file | `C` | clear all that has ended |
 | `D` | cancel everything | `Esc` `q` | close |
 
 After a lost connection, `r` on one file retries all that failed with it. A file
-starts again from the beginning.
+starts again from the beginning. `C` also clears what has failed or was cancelled,
+and that can then not be retried.
+
+The answers to a question, of which it shows those that fit:
+
+| Key | Action | For all of the same `c` |
+|---|---|---|
+| `o` | replace the file | `O` |
+| `s` | skip | `S` |
+| `r` | give another name | `N`, which adds a number: `name (1)` |
+| `w` | write over the file, if it cannot be replaced | `W` |
 
 Good to know:
 
 - **Deleting is permanent.** There is no trash on either side. sshelf counts what
-  is inside and asks first.
+  is inside and asks first. If the queue still has to copy some of it, the
+  question tells how many files or folders would be lost.
 - **Passwords.** If the server wants a password, a second factor or a host key
   confirmation, sshelf steps aside and ssh asks in the terminal. On Windows the
-  file manager works with keys and an agent only.
+  file manager works with keys and an agent only, and an unknown host key is an
+  error: connect once with `Enter` first.
 - **`--readonly` protects only the ssh config.** Files can still be copied,
   renamed and deleted.
 - **Links.** A link to a file is copied as the file. Inside a folder, links to
   folders, broken links and special files such as sockets are skipped and listed
   in the queue. A link to a folder that you choose yourself is copied as a
   folder. Deleting a link never touches what it leads to.
+- **Deep folders.** Folders nested more than 64 deep are not copied.
 - **Owner and group are not kept.** A new file gets the permissions and the time
-  of the source, and a replaced one keeps its own permissions.
-- **Versions are compared by size and time.** Before replacing a file, sshelf
-  checks that it is still the one it asked you about. A change that keeps the
-  size and the time, to the second, is not noticed. A source that is written to
-  while it is copied can arrive as a mix of old and new.
-- **Quit with `q`.** It asks, then stops the copies and cleans up. Closing the
-  terminal window stops a copy at once, and the queue is not saved. That, or a
-  lost connection, can leave a `.sshelf-*.part` file in the target folder, which
-  you can delete.
+  of the source, and a replaced one keeps its own permissions. A new folder does
+  not get the time of the source.
+- **Versions are compared by size and time.** After an answer for one file,
+  sshelf checks before replacing it that it is still the one it asked you about.
+  An answer for all replaces whatever is there by then. A change that keeps the
+  size and the time, to the second, is not noticed.
+- **A source that changes while it is copied** can arrive as a mix of old and
+  new. The file then counts as copied, with a warning in the queue.
+- **Quit with `q` from the host list.** It asks, then stops the copies and cleans
+  up. Closing the terminal window stops a copy at once, and the queue is not
+  saved. That, or a lost connection, can leave a `.sshelf-*.part` file in the
+  target folder. Before you delete it, check that the file itself is there: on
+  some servers the leftover can be the only complete copy.
 
 ## Language
 
