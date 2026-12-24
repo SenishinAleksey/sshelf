@@ -1,13 +1,24 @@
 # sshelf
 
-A fast terminal UI for your `~/.ssh/config`, written in Rust. Inspired by
-[lazyssh](https://github.com/adembc/lazyssh), with the features its issue
-tracker asked for most.
+**An SSH host manager and a full SFTP file manager in one terminal app**, written
+in Rust.
+
+- **Hosts.** Browse, search, edit and connect to everything in your
+  `~/.ssh/config`, without losing a comment or a space in it.
+- **Files.** Press `x` on a host to get two panels, this computer and the server.
+  Copy files and whole folders both ways in the background, rename, delete and
+  create folders. It uses the `ssh` you already have, with the same keys, agent
+  and jump hosts, and needs nothing but SFTP on the server.
 
 ![sshelf demo](demo/demo.gif)
 
 ## Features
 
+- **File manager.** Your files and the server's side by side, over SFTP. Files
+  and folders are copied in the background, through a queue with progress and
+  questions, while you browse, use other hosts or work in an ssh session.
+  Rename, delete and create folders on both sides. See
+  [File manager](#file-manager).
 - **Your config stays yours.** A lossless parser rewrites only the lines you
   changed: comments, indentation, `Key=value` style, quoting, CRLF and
   `ProxyCommand` lines are kept as they are.
@@ -34,11 +45,6 @@ tracker asked for most.
 - **Tunnels.** Start `-L/-R/-D` forwards, or a host's configured forwards, in
   the background. A panel shows each tunnel's status and log and lets you stop
   it.
-- **File manager.** Your files and the server's side by side, over SFTP. Files
-  and folders are copied in the background, through a queue with progress and
-  questions, while you browse, use other hosts or work in an ssh session.
-  Rename, delete and create folders on both sides. See
-  [File manager](#file-manager).
 - **scp and sshfs.** Run scp up or down with path completion, open an sftp shell,
   or copy a ready-made scp/sshfs command.
 - **Keys.** `ssh-copy-id` a key to a host, generate an ed25519 key, assign a key
@@ -244,8 +250,15 @@ cargo run -- -F tests/fixtures/demo/config   # play without touching your config
 ```
 
 The demo GIF is recorded with [vhs](https://github.com/charmbracelet/vhs) in a
-throwaway `$HOME` (`demo/setup.sh`), so your own config is never shown:
+throwaway `$HOME` (`demo/setup.sh`), so your own config is never shown. The file
+manager in it talks to a private `sshd` on 127.0.0.1, so recording needs Linux,
+OpenSSH's server and 1.5 GB of free space in `/tmp`:
 
 ```sh
 cargo build --release && vhs demo/demo.tape
 ```
+
+## Thanks
+
+To [lazyssh](https://github.com/adembc/lazyssh) for the idea, and to the people in
+its issue tracker, whose requests shaped the first features.
