@@ -9,6 +9,17 @@ pub fn tilde(p: &Path) -> String {
     }
 }
 
+/// How many characters of a reason that a server or ssh gives are kept. It is drawn
+/// in every frame, and in the queue every file that waits for the host gets a copy.
+const LONGEST_REASON: usize = 1000;
+
+pub fn cut_reason(text: &str) -> &str {
+    match text.char_indices().nth(LONGEST_REASON) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
 /// Quote for display in a copyable shell command.
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()

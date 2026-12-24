@@ -626,7 +626,26 @@ fn english() -> &'static Locale {
     ENGLISH.get_or_init(Locale::english)
 }
 
+// The language of this thread while `speaking` runs.
+#[cfg(test)]
+thread_local!(static SPOKEN: std::cell::Cell<Option<&'static Locale>> = const { std::cell::Cell::new(None) });
+
+/// For tests: runs `act` with the interface of this thread in a bundled language.
+#[cfg(test)]
+pub fn speaking<T>(code: &str, act: impl FnOnce() -> T) -> T {
+    let (_, text) = embedded::EMBEDDED.iter().find(|(c, _)| *c == code).unwrap();
+    let (locale, _) = Locale::parse(code, text, Some(english())).unwrap();
+    SPOKEN.set(Some(Box::leak(Box::new(locale))));
+    let result = act();
+    SPOKEN.set(None);
+    result
+}
+
 fn locale() -> &'static Locale {
+    #[cfg(test)]
+    if let Some(spoken) = SPOKEN.get() {
+        return spoken;
+    }
     LOCALE.get().unwrap_or_else(english)
 }
 

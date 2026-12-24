@@ -10,6 +10,7 @@ use super::fs::{Entry, Fs, FsError, Kind, Meta};
 use super::local::LocalFs;
 use super::path::{FsPath, display_name, numbered, valid_local_name, valid_name};
 use crate::sftp::session::{ConnectError, KillHandle, Sessions};
+use crate::util::cut_reason;
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -64,6 +65,14 @@ pub enum State {
 }
 
 impl State {
+    fn no_connection(why: &str) -> State {
+        State::Failed {
+            message: cut_reason(why).to_string(),
+            leftover: None,
+            no_connection: true,
+        }
+    }
+
     /// Whether nothing more will happen without a retry.
     fn ended(&self) -> bool {
         let goes_on = matches!(
@@ -652,7 +661,7 @@ impl Items {
             }
             Ok(ended) => ended,
             Err(CopyError { error, leftover }) => {
-                let message = error.to_string();
+                let message = cut_reason(&error.to_string()).to_string();
                 let no_connection = matches!(error, FsError::Disconnected(_));
                 if no_connection {
                     self.fail_waiting(&current.host, &message);
@@ -744,12 +753,7 @@ impl Items {
         let ids = self.waiting.iter().flat_map(|index| index.values());
         let same = |id: &u64| self.slots.get(id).is_some_and(|s| s.item.host == host);
         for id in ids.copied().filter(same).collect::<Vec<_>>() {
-            let state = State::Failed {
-                message: message.to_string(),
-                leftover: None,
-                no_connection: true,
-            };
-            self.set_state(id, state);
+            self.set_state(id, State::no_connection(message));
         }
     }
 
@@ -765,12 +769,7 @@ impl Items {
         };
         self.fail_waiting(&job.host, &message);
         self.current = None;
-        let state = State::Failed {
-            message,
-            leftover: None,
-            no_connection: true,
-        };
-        self.set_state(job.id, state);
+        self.set_state(job.id, State::no_connection(&message));
     }
 
     fn is_current(&self, attempt: u64) -> bool {
@@ -902,11 +901,7 @@ impl Items {
         for id in self.all(|i| i.state == State::LoggingIn(login)) {
             let state = match &result {
                 Ok(()) => State::Waiting,
-                Err(why) => State::Failed {
-                    message: why.clone(),
-                    leftover: None,
-                    no_connection: true,
-                },
+                Err(why) => State::no_connection(why),
             };
             self.set_state(id, state);
         }
@@ -2157,6 +2152,39 @@ mod tests {
         assert_eq!(item(&q, "a2").state, DONE);
         failure(&item(&q, "a3"));
         assert_eq!(*connects.lock().unwrap(), ["a", "b", "a"]);
+    }
+
+    /// Every waiting item gets a copy, and ssh's own words come this way too.
+    #[test]
+    fn long_reason_is_cut() {
+        let long = "ж".repeat(100_000);
+        let s = setup();
+        let words = long.clone();
+        let q = queue(move |_| Err(ConnectError::Failed(words.clone())));
+        s.upload(&q, s.sources(&["1", "2", "3"]));
+        let login = 1;
+        for after_a_login in [false, true] {
+            if after_a_login {
+                assert!(q.retry_after(q.items()[0].id, login));
+                q.login_ended(login, Err(long.clone()));
+            }
+            let items = settle(&q);
+            assert_eq!(items.len(), 3);
+            for i in &items {
+                assert_eq!(failure(i), "ж".repeat(1000), "{after_a_login}");
+            }
+        }
+        // While a file is copied.
+        let faults = Faults {
+            fail_read_after: Some((0, FsError::Disconnected(long))),
+            ..Faults::default()
+        };
+        let (q, shared) = faulty_queue();
+        *shared.lock().unwrap() = faults;
+        s.download(&q, s.sources(&["4", "5"]));
+        for i in settle(&q) {
+            assert!(failure(&i).chars().count() <= 1000);
+        }
     }
 
     #[test]

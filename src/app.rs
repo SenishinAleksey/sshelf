@@ -2299,13 +2299,79 @@ mod tests {
         }
 
         fn draw(&mut self) -> String {
-            let backend = ratatui::backend::TestBackend::new(120, 30);
+            self.draw_in(120, 30)
+        }
+
+        fn draw_in(&mut self, width: u16, height: u16) -> String {
+            let backend = ratatui::backend::TestBackend::new(width, height);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
             let draw = |f: &mut ratatui::Frame| crate::ui::draw(f, &mut self.app);
             terminal.draw(draw).unwrap();
             let cells = terminal.backend().buffer().content();
             cells.iter().map(|c| c.symbol()).collect()
         }
+    }
+
+    /// What needs the user must not be cut off because of what does not.
+    #[test]
+    fn login_gives_way_in_the_top_bar() {
+        let mut b = copying_bench();
+        // web-1 needs a login, and on web-2 the name is taken.
+        b.app.queue = Queue::new(Box::new(Connect(|host: &str| match host {
+            "web-1" => Err(ConnectError::NeedsTerminal),
+            _ => Ok(this_machine()),
+        })));
+        std::fs::write(b.there("a"), "old").unwrap();
+        let source = fs_path(&b._dir.path().join("here/a"));
+        for host in ["web-1", "web-2"] {
+            let sources = vec![(source.clone(), false)];
+            let dest = fs_path(&b.there(""));
+            b.app.queue.add(host, Direction::Upload, sources, dest);
+        }
+        b.wait("one fails and one asks", |a| {
+            a.queue.failed() == 1 && a.queue.progress().is_some_and(|p| p.asking == 1)
+        });
+        let failed = b.app.queue.items()[0].id;
+        assert!(b.app.queue.retry_after(failed, 1));
+        b.press(KeyCode::Esc);
+        b.app.readonly = true;
+        let mut top = |width: u16| {
+            let screen = b.draw_in(width, 30);
+            screen.chars().take(width.into()).collect::<String>()
+        };
+        for (code, login, asking, badge) in [
+            ("en", "logging in: 1", "answers needed: 1", "READ-ONLY"),
+            (
+                "fr",
+                "connexion en cours : 1",
+                "attendent une réponse : 1",
+                "LECTURE SEULE",
+            ),
+        ] {
+            crate::i18n::speaking(code, || {
+                let text = top(100);
+                assert!([login, asking, badge].iter().all(|s| text.contains(s)));
+                let text = top(45);
+                assert!(!text.contains(login), "{text}");
+                assert!(text.contains(asking) && text.contains(badge), "{text}");
+            });
+        }
+        let started = b.app.tunnels.start("sleep", None, "60", &[]);
+        assert!(started.is_ok());
+        let text: String = b.draw_in(45, 30).chars().take(45).collect();
+        for part in ["answers needed: 1", "1 tunnel", "READ-ONLY"] {
+            assert!(text.contains(part), "{text}");
+        }
+        // Too narrow for all that: only whole parts, and the question last of all.
+        crate::i18n::speaking("fr", || {
+            let text: String = b.draw_in(45, 30).chars().take(45).collect();
+            assert!(text.contains("attendent une réponse : 1"), "{text}");
+            assert!(text.contains("LECTURE SEULE"), "{text}");
+            assert!(!text.contains('⇄'), "{text}");
+            let text: String = b.draw_in(30, 30).chars().take(30).collect();
+            assert!(text.contains("attendent une réponse : 1"), "{text}");
+        });
+        b.app.tunnels.stop_all();
     }
 
     #[test]

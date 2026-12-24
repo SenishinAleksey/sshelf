@@ -203,41 +203,71 @@ fn draw_top(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
             t.dim(),
         ));
     }
-    let mut right = Vec::new();
-    if let Some(p) = app.queue.progress() {
-        if !is_idle(&p) {
-            let mut text = format!("↑↓ {}", percent_text(&p));
+    let mut right = top_right(app, t);
+    // Nothing is cut off. The login gives way first, then the name of the program and
+    // the rest. The question stays: it needs the user.
+    let width = |parts: &[Option<Span>]| parts.iter().flatten().map(Span::width).sum::<usize>();
+    let all = usize::from(area.width);
+    let beside_name = all.saturating_sub(NAME_WIDTH.into());
+    let order = [
+        (LOGIN, beside_name),
+        (PROGRESS, all),
+        (TUNNELS, all),
+        (BADGE, all),
+    ];
+    for (part, room) in order {
+        if width(&right) > room {
+            right[part] = None;
+        }
+    }
+    let rw = width(&right) as u16;
+    let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(rw)]).areas(area);
+    if l.width >= NAME_WIDTH {
+        f.render_widget(Paragraph::new(Line::from(left)), l);
+    }
+    let right: Vec<Span> = right.into_iter().flatten().collect();
+    f.render_widget(Paragraph::new(Line::from(right)), r);
+}
+
+/// " ⌁ sshelf "
+const NAME_WIDTH: u16 = 10;
+/// The places of `top_right`.
+const PROGRESS: usize = 0;
+const LOGIN: usize = 1;
+const TUNNELS: usize = 3;
+const BADGE: usize = 4;
+
+/// The right side of the top bar: the progress of the queue, its logins and its
+/// questions, the tunnels and whether the config is read-only.
+fn top_right(app: &App, t: &Theme) -> [Option<Span<'static>>; 5] {
+    let progress = app.queue.progress();
+    let queue = progress.as_ref();
+    let n = app.tunnels.running();
+    [
+        queue.filter(|p| !is_idle(p)).map(|p| {
+            let mut text = format!("↑↓ {}", percent_text(p));
             if p.waiting > 0 {
                 text += &format!(" · {}", p.waiting);
             }
-            right.push(Span::styled(text + "  ", t.accent()));
-        }
-        if p.logging_in > 0 {
+            Span::styled(text + "  ", t.accent())
+        }),
+        queue.filter(|p| p.logging_in > 0).map(|p| {
             let text = format!("{}  ", tr!(fm_logging_in, p.logging_in));
-            right.push(Span::styled(text, t.accent()));
-        }
-        if p.asking > 0 {
+            Span::styled(text, t.accent())
+        }),
+        queue.filter(|p| p.asking > 0).map(|p| {
             let text = format!("{}  ", tr!(top_asking, p.asking));
-            right.push(Span::styled(text, Style::new().fg(t.warn)));
-        }
-    }
-    let n = app.tunnels.running();
-    if n > 0 {
-        right.push(Span::styled(
-            format!("⇄ {} ", count(n, Noun::Tunnel)),
-            Style::new().fg(t.ok),
-        ));
-    }
-    if app.readonly {
-        right.push(Span::styled(
-            tr!(readonly_badge),
-            Style::new().fg(t.panel_bg).bg(t.warn),
-        ));
-    }
-    let rw: u16 = right.iter().map(|s| s.width() as u16).sum();
-    let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(rw)]).areas(area);
-    f.render_widget(Paragraph::new(Line::from(left)), l);
-    f.render_widget(Paragraph::new(Line::from(right)), r);
+            Span::styled(text, Style::new().fg(t.warn))
+        }),
+        (n > 0).then(|| {
+            let text = format!("⇄ {} ", count(n, Noun::Tunnel));
+            Span::styled(text, Style::new().fg(t.ok))
+        }),
+        app.readonly.then(|| {
+            let style = Style::new().fg(t.panel_bg).bg(t.warn);
+            Span::styled(tr!(readonly_badge), style)
+        }),
+    ]
 }
 
 fn ping_dot(app: &App, name: &str, t: &Theme) -> (Span<'static>, Span<'static>) {

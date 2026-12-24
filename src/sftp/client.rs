@@ -27,6 +27,8 @@ const BLOCK: u32 = 32 * 1024;
 const MAX_HANDLE: usize = 256;
 /// How much of a text that is not SFTP goes into the error.
 const MAX_BANNER: usize = 200;
+/// A server could go on listing a folder for ever, until the memory is full.
+const MAX_ENTRIES: usize = 1_000_000;
 
 pub struct Client {
     r: BufReader<Box<dyn Read + Send>>,
@@ -39,6 +41,8 @@ pub struct Client {
     posix_rename: bool,
     read_len: u32,
     write_len: u32,
+    /// How many entries a folder may have.
+    max_entries: usize,
 }
 
 impl Client {
@@ -52,6 +56,7 @@ impl Client {
             posix_rename: false,
             read_len: BLOCK,
             write_len: BLOCK,
+            max_entries: MAX_ENTRIES,
         };
         c.transmit(&Request::Init.encode(0))?;
         let extensions = match proto::read_response(&mut c.r) {
@@ -251,9 +256,17 @@ impl Client {
     /// Everything in an open folder, with `target` not filled in.
     fn read_dir(&mut self, handle: &[u8]) -> Result<Vec<Entry>, FsError> {
         let mut entries = Vec::new();
+        let mut received = 0;
         loop {
             match self.call(&Request::ReadDir(handle))? {
                 Response::Names(names) if !names.is_empty() => {
+                    received += names.len();
+                    if received > self.max_entries {
+                        return Err(FsError::Other(format!(
+                            "the folder has more than {} entries",
+                            self.max_entries
+                        )));
+                    }
                     // A name such as `../x` would lead a copy out of its folder.
                     let good = names.into_iter().filter(|(name, _)| valid_name(name));
                     entries.extend(good.map(|(name, attrs)| Entry {
@@ -1068,6 +1081,44 @@ mod tests {
             body.extend([string(name), string(b""), int(4), int(*mode)].concat());
         }
         packet(104, &body)
+    }
+
+    /// A server whose folder never ends, unless it does after `parts` replies of two
+    /// names.
+    fn endless(name: &'static [u8], parts: usize) -> (Fake, Client) {
+        let mut left = parts;
+        Fake::connect(&[], move |kind, id, _| {
+            vec![match kind {
+                11 => handle(id),
+                12 if left == 0 => status(id, 1),
+                12 => {
+                    left -= 1;
+                    listing(id, &[(name, 0o100_644), (b"b", 0o100_644)])
+                }
+                _ => status(id, 0),
+            }]
+        })
+    }
+
+    #[test]
+    fn endless_folder_is_given_up() {
+        // Names that are left out count too.
+        for name in [&b"a"[..], b"../a"] {
+            let (fake, mut c) = endless(name, usize::MAX);
+            c.max_entries = 10;
+            let Err(FsError::Other(why)) = c.list(&p("d")) else {
+                panic!("it was listed");
+            };
+            assert!(why.contains("more than 10 entries"), "{why}");
+            assert_eq!(fake.seen(12).len(), 6);
+            // The folder is closed and the connection still good.
+            assert_eq!(fake.seen(4).len(), 1);
+            assert_eq!(c.remove(&p("f")), Ok(()));
+        }
+        let (_, mut c) = endless(b"a", 5);
+        assert_eq!(c.max_entries, 1_000_000);
+        c.max_entries = 10;
+        assert_eq!(c.list(&p("d")).unwrap().len(), 10);
     }
 
     /// Type, id and body of a request in; reply packets out.

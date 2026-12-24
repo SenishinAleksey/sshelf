@@ -2,6 +2,7 @@
 //! extensions in use. Whatever the server sends is untrusted: bad input is an
 //! error, never a panic or a large allocation.
 
+use crate::util::cut_reason;
 use std::io::{self, Read};
 
 /// The longest packet accepted from the server, without its length prefix.
@@ -317,7 +318,7 @@ fn parse(packet: &[u8]) -> Result<(u32, Response), ProtoError> {
             let message = if body.0.is_empty() {
                 String::new()
             } else {
-                String::from_utf8_lossy(body.string()?).into_owned()
+                cut_reason(&String::from_utf8_lossy(body.string()?)).to_string()
             };
             Response::Status { code, message }
         }
@@ -592,6 +593,24 @@ mod tests {
         let (id, response) = read(&packet(105, &body)).unwrap();
         assert_eq!(id, 6);
         assert_eq!(response, Response::Attrs(parsed_full_attrs()));
+    }
+
+    #[test]
+    fn long_status_is_cut_between_characters() {
+        // The last one is not UTF-8.
+        for text in ["x".repeat(250_000), "ж".repeat(1001), "€".repeat(1000)]
+            .map(String::into_bytes)
+            .into_iter()
+            .chain([vec![0xff; 2000]])
+        {
+            let body = [int(5), int(4), string(&text), string(b"")].concat();
+            let (_, response) = read(&packet(101, &body)).unwrap();
+            let Response::Status { message, .. } = response else {
+                panic!("{response:?}");
+            };
+            assert_eq!(message.chars().count(), 1000);
+            assert!(String::from_utf8_lossy(&text).starts_with(&message));
+        }
     }
 
     #[test]
