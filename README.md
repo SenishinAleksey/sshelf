@@ -58,9 +58,19 @@ asks for the password itself.
 
 ## Install
 
+On Linux x86_64 with glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or
+later), take the ready-made binary from the
+[latest release](https://github.com/SenishinAleksey/sshelf/releases/latest).
+
+Anywhere else, build it with [Rust](https://rustup.rs) 1.89 or newer:
+
 ```sh
-cargo install --path .
+cargo install --git https://github.com/SenishinAleksey/sshelf --locked
 ```
+
+In a clone of the repository, use `cargo install --path . --locked`. Both put the
+program into `~/.cargo/bin`, which has to be in your `PATH`. sshelf runs the `ssh`
+of your system, so OpenSSH has to be installed.
 
 ## Usage
 
