@@ -536,9 +536,9 @@ fn fitting_question(
     shorter.find_map(|w| Some(ask(&shorten(&what, w))).filter(fits))
 }
 
-/// Whether all that matters is on the screen: what, how many, where, what is kept, and
-/// the keys. The list of names and the folder are left out first, then the middle of a
-/// long name.
+/// Whether all that matters is on the screen: what, how many, where, what is lost with
+/// it, what is kept, and the keys. The list of names and the folder are left out first,
+/// then the middle of a long name.
 fn draw_question(f: &mut Frame, m: &Manager, chosen: &Chosen, count: u64, t: &Theme) -> bool {
     let width = text_width(f);
     // Not until it counts.
@@ -550,6 +550,10 @@ fn draw_question(f: &mut Frame, m: &Manager, chosen: &Chosen, count: u64, t: &Th
         Span::raw(tr!(no)),
     ]);
     let mut bottom = Vec::new();
+    if m.to_copy > 0 {
+        let text = tr!(fm_uncopied, m.to_copy);
+        bottom.extend(wrapped(&text, width, Style::new().fg(t.warn)));
+    }
     if chosen.hidden > 0 {
         let text = tr!(fm_marks_kept, chosen.hidden);
         bottom.extend(wrapped(&text, width, Style::new().fg(t.warn)));
@@ -1173,6 +1177,61 @@ mod tests {
             assert_eq!(found, listed, "{h}:\n{screen}");
             if listed > 0 {
                 assert!(screen.contains(&format!("and {} more", 50 - listed)));
+            }
+        }
+    }
+
+    /// In every language, and down to the smallest screen on which `y` counts.
+    #[test]
+    fn files_still_to_be_copied_are_always_told() {
+        let warn = Theme::by_name("dusk", &Default::default()).warn;
+        for code in crate::i18n::bundled() {
+            crate::i18n::speaking(code, || {
+                let text = tr!(fm_uncopied, 12_345);
+                let bare = |s: &str| s.replace(' ', "");
+                let mut answered = 0;
+                for (w, h) in [80, 45, 30, 20]
+                    .into_iter()
+                    .flat_map(|w| (5..20).map(move |h| (w, h)))
+                {
+                    let mut m = asking(&["old/", "new"], 7);
+                    m.to_copy = 12_345;
+                    let screen = draw(&mut m, w, h);
+                    m.pass_time(Duration::from_secs(2));
+                    press(&mut m, KeyCode::Char('y'));
+                    if matches!(m.dialog, Dialog::ConfirmDelete { .. }) {
+                        continue;
+                    }
+                    answered += 1;
+                    let left = usize::from((w - DIALOG.min(w - 2)) / 2) + 1;
+                    let inside =
+                        |l: &String| l.chars().skip(left).take_while(|c| *c != '│').collect();
+                    let shown: Vec<String> = screen.iter().map(inside).collect();
+                    assert!(
+                        bare(&shown.concat()).contains(&bare(&text)),
+                        "{code} {w}x{h}: {text}\n{}",
+                        screen.join("\n")
+                    );
+                }
+                assert!(answered > 20, "{code}: {answered}");
+            });
+        }
+        // In the colour of a warning, and not at all if there is nothing.
+        let theme = Theme::by_name("dusk", &Default::default());
+        for (n, told) in [(3, true), (0, false)] {
+            let mut m = asking(&["old/"], 0);
+            m.to_copy = n;
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            let draw = |f: &mut Frame| draw_manager(f, &mut m, None, &theme);
+            terminal.draw(draw).unwrap();
+            let buffer = terminal.backend().buffer();
+            let cells = buffer.content();
+            let text: String = cells.iter().map(|c| c.symbol()).collect();
+            let at = text.find("Still to be copied: 3. They will be lost.");
+            assert_eq!(at.is_some(), told);
+            if let Some(at) = at {
+                let cell = text[..at].chars().count();
+                assert_eq!(cells[cell].fg, warn);
             }
         }
     }

@@ -1404,6 +1404,7 @@ impl App {
         let nowhere = || (FsPath(Vec::new()), FsPath(Vec::new()));
         let dirs = self.last_dirs.get(&host).cloned().unwrap_or_else(nowhere);
         let mut m = Manager::new(self.last_manager, host, dirs, self.files_tx.clone());
+        m.uncopied = self.queue.uncopied();
         m.open_local();
         self.log_in(&mut m);
         self.mode = Mode::Files(Box::new(m));
@@ -2242,8 +2243,12 @@ mod tests {
     /// The file manager of web-1 is open and ready: `here` is on the left and `there`,
     /// also on this machine, on the right. The queue copies on this machine too.
     fn copying_bench() -> Bench {
+        copying_bench_with(Queue::new(Box::new(Connect(|_: &str| Ok(this_machine())))))
+    }
+
+    fn copying_bench_with(queue: Queue) -> Bench {
         let mut b = bench_with("exec sleep 60");
-        b.app.queue = Queue::new(Box::new(Connect(|_: &str| Ok(this_machine()))));
+        b.app.queue = queue;
         let root = b._dir.path().canonicalize().unwrap();
         for name in ["here", "there"] {
             std::fs::create_dir(root.join(name)).unwrap();
@@ -2310,6 +2315,39 @@ mod tests {
             let cells = terminal.backend().buffer().content();
             cells.iter().map(|c| c.symbol()).collect()
         }
+    }
+
+    /// `c` on a file and `d` before it is copied.
+    #[test]
+    fn deleting_what_is_still_to_be_copied() {
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let (closed, waits) = (gate.lock().unwrap(), gate.clone());
+        let connect = Connect(move |_: &str| {
+            drop(waits.lock());
+            Ok(this_machine())
+        });
+        let mut b = copying_bench_with(Queue::new(Box::new(connect)));
+        b.type_keys("j c");
+        b.type_keys("kd");
+        let asks = |a: &App| {
+            let Mode::Files(m) = &a.mode else {
+                return false;
+            };
+            matches!(m.dialog, Dialog::ConfirmDelete { .. })
+        };
+        b.wait("it asks", asks);
+        assert!(
+            b.draw()
+                .contains("Still to be copied: 1. They will be lost.")
+        );
+        b.type_keys("n");
+        drop(closed);
+        b.copied();
+        assert!(b.there("a").exists());
+        // Now there is nothing to warn about.
+        b.type_keys("d");
+        b.wait("it asks", asks);
+        assert!(!b.draw().contains("Still to be copied"));
     }
 
     /// What needs the user must not be cut off because of what does not.

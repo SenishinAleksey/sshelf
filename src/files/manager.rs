@@ -5,7 +5,7 @@ use super::fs::{FsError, Kind};
 use super::local::LocalFs;
 use super::pane::{Pane, Problem, RowRef, SortBy, is_folder};
 use super::path::{FsPath, display_name, valid_local_name, valid_name};
-use super::queue::{Connection, Direction};
+use super::queue::{Connection, Direction, Uncopied};
 use super::reading::{HELD, Reading, TIME_TO_READ};
 use super::worker::{Cmd, Reply, Worker};
 use crate::i18n::{Noun, count as counted};
@@ -222,6 +222,10 @@ pub struct Manager {
     last_request: u64,
     /// Of the question about deleting, which `y` answers.
     pub reading: Reading,
+    /// What the queue has still to copy.
+    pub uncopied: Uncopied,
+    /// How much of what the question about deleting names, as the question says.
+    pub to_copy: usize,
     /// When counting or deleting ended, or the last key ignored because of that. Esc
     /// and Enter that come soon after it could have been meant for that.
     ended: Option<Instant>,
@@ -320,6 +324,8 @@ impl Manager {
             last_click: None,
             last_request: 0,
             reading: Reading::default(),
+            uncopied: Box::new(|_, _, _| 0),
+            to_copy: 0,
             ended: None,
             copied: None,
         }
@@ -637,8 +643,8 @@ impl Manager {
                 self.dialog = Dialog::Rename { from, edit };
             }
             (Dialog::Counting { chosen, .. }, Reply::Counted(count)) => {
-                self.reading.start_over();
-                self.dialog = Dialog::ConfirmDelete { chosen, count };
+                self.to_copy = self.still_to_copy(&chosen);
+                self.ask_whether_to_delete(chosen, count);
             }
             (
                 Dialog::Deleting { folder, total, .. },
@@ -861,6 +867,21 @@ impl Manager {
         }
     }
 
+    /// Shows the question. It has to be read before `y` counts.
+    fn ask_whether_to_delete(&mut self, chosen: Chosen, count: u64) {
+        self.reading.start_over();
+        self.dialog = Dialog::ConfirmDelete { chosen, count };
+    }
+
+    /// How many files the queue could not copy any more without what is chosen.
+    fn still_to_copy(&self, chosen: &Chosen) -> usize {
+        let dir = match self.active {
+            Side::Local => Direction::Upload,
+            Side::Remote => Direction::Download,
+        };
+        (self.uncopied)(&self.host, dir, &chosen.paths)
+    }
+
     fn delete(&mut self, chosen: Chosen, total: u64) {
         let cancel = Arc::new(AtomicBool::new(false));
         let request = self.request(Cmd::Delete {
@@ -1023,7 +1044,14 @@ impl Manager {
             Dialog::ConfirmDelete { chosen, count } => match k.code {
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => {}
                 KeyCode::Char('y' | 'Y') if !has_modifier(k) && self.reading.done() => {
-                    self.delete(chosen, count)
+                    let to_copy = self.still_to_copy(&chosen);
+                    if to_copy > self.to_copy {
+                        // The user has agreed to lose fewer.
+                        self.to_copy = to_copy;
+                        self.ask_whether_to_delete(chosen, count);
+                    } else {
+                        self.delete(chosen, count);
+                    }
                 }
                 _ => self.dialog = Dialog::ConfirmDelete { chosen, count },
             },
@@ -1267,6 +1295,7 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
@@ -2277,6 +2306,99 @@ mod tests {
         until(&mut m, &rx, settled);
         let start = fs_path(&std::env::current_dir().unwrap().canonicalize().unwrap());
         assert_eq!(m.dirs(), (start.clone(), start));
+    }
+
+    /// Lets the queue have `n` files to copy, whatever is asked for. Also returns what
+    /// that was.
+    #[allow(clippy::type_complexity)]
+    fn with_queue(
+        m: &mut Manager,
+        n: usize,
+    ) -> (
+        Arc<AtomicUsize>,
+        Receiver<(String, Direction, Vec<(FsPath, bool)>)>,
+    ) {
+        let left = Arc::new(AtomicUsize::new(n));
+        let (tx, rx) = channel();
+        let n = left.clone();
+        m.uncopied = Box::new(move |host, dir, paths| {
+            tx.send((host.to_string(), dir, paths.to_vec())).unwrap();
+            n.load(Ordering::SeqCst)
+        });
+        (left, rx)
+    }
+
+    #[test]
+    fn more_to_copy_asks_again() {
+        let (dir, mut m, rx) = live();
+        let (left, _asked) = with_queue(&mut m, 1);
+        go(&mut m, "one");
+        ask(&mut m, &rx);
+        assert!(screen(&mut m).contains("Still to be copied: 1. They will be lost."));
+        // The folder has been listed in the meantime.
+        left.store(3, Ordering::SeqCst);
+        press(&mut m, "y");
+        assert!(asked(&m));
+        // What has not been on the screen cannot have been read.
+        pause(&mut m);
+        press(&mut m, "y");
+        assert!(asked(&m));
+        pause(&mut m);
+        assert!(screen(&mut m).contains("Still to be copied: 3. They will be lost."));
+        m.pass_time(Duration::from_millis(400));
+        press(&mut m, "y");
+        assert!(asked(&m));
+        // Again and again, if need be.
+        read(&mut m);
+        left.store(4, Ordering::SeqCst);
+        press(&mut m, "y");
+        assert!(asked(&m));
+        assert!(dir.path().join("one/two").exists());
+        // Fewer are no reason to ask.
+        read(&mut m);
+        left.store(2, Ordering::SeqCst);
+        press(&mut m, "y");
+        assert!(matches!(m.dialog, Dialog::Deleting { .. }));
+        until(&mut m, &rx, settled);
+        assert!(!dir.path().join("one").exists());
+    }
+
+    #[test]
+    fn holding_y_does_not_answer_the_question_shown_again() {
+        let (dir, mut m, rx) = live();
+        let (left, _asked) = with_queue(&mut m, 1);
+        go(&mut m, "one");
+        ask(&mut m, &rx);
+        left.store(2, Ordering::SeqCst);
+        for _ in 0..100 {
+            press(&mut m, "y");
+            assert!(asked(&m));
+            m.reading.drawn(true);
+            m.pass_time(Duration::from_millis(30));
+        }
+        assert!(dir.path().join("one/two").exists());
+    }
+
+    #[test]
+    fn queue_is_asked_about_the_chosen_side() {
+        let (_dir, mut m, rx, _faults) = faulty();
+        let (_, asked_for) = with_queue(&mut m, 0);
+        for (side, expected) in [
+            (Side::Remote, Direction::Download),
+            (Side::Local, Direction::Upload),
+        ] {
+            m.active = side;
+            go(&mut m, "one");
+            ask(&mut m, &rx);
+            let one = m.pane().path.join(b"one");
+            // Once, however often it is drawn.
+            for _ in 0..3 {
+                assert!(!screen(&mut m).contains("Still to be copied"));
+            }
+            let calls: Vec<_> = asked_for.try_iter().collect();
+            assert_eq!(calls, [("web-1".to_string(), expected, vec![(one, true)])]);
+            press(&mut m, "n");
+        }
     }
 
     #[test]

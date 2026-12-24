@@ -907,6 +907,23 @@ impl Items {
         }
     }
 
+    /// How many unfinished items have their source at or under one of the paths. A
+    /// folder that is not listed yet counts too if one of them is inside of it.
+    fn uncopied(&self, host: &str, dir: Direction, paths: &[(FsPath, bool)]) -> usize {
+        // There may be very many of both.
+        let chosen: HashSet<&[u8]> = paths.iter().map(|(p, _)| &p.0[..]).collect();
+        let around: HashSet<&[u8]> = paths.iter().flat_map(|(p, _)| p.with_parents()).collect();
+        let affected = |i: &Item| {
+            !i.state.ended()
+                && i.dir == dir
+                // Uploads to any host are from this computer.
+                && (dir == Direction::Upload || i.host == host)
+                && (i.from.with_parents().any(|p| chosen.contains(p))
+                    || i.is_dir && around.contains(&i.from.0[..]))
+        };
+        self.slots.values().filter(|s| affected(&s.item)).count()
+    }
+
     fn clear_finished(&mut self) {
         self.slots.retain(|_, s| !s.item.state.ended());
         self.order.retain(|id| self.slots.contains_key(id));
@@ -1171,6 +1188,13 @@ impl Queue {
         }
     }
 
+    /// Counts what is still to be copied from some paths of a host, or for uploads of
+    /// this computer. Looks at every item, so it is not for every frame.
+    pub fn uncopied(&self) -> Uncopied {
+        let shared = self.shared.clone();
+        Box::new(move |host, dir, paths| shared.lock().uncopied(host, dir, paths))
+    }
+
     /// Answers the question of the item, or with `all` all such questions of its
     /// batch, future ones included. What makes no sense as an answer is ignored.
     pub fn answer(&self, id: u64, a: Answer, all: bool) {
@@ -1271,6 +1295,9 @@ impl Drop for Queue {
         self.stop();
     }
 }
+
+/// See `Queue::uncopied`.
+pub type Uncopied = Box<dyn Fn(&str, Direction, &[(FsPath, bool)]) -> usize + Send>;
 
 enum Step {
     Work(Job),
@@ -2185,6 +2212,88 @@ mod tests {
         for i in settle(&q) {
             assert!(failure(&i).chars().count() <= 1000);
         }
+    }
+
+    #[test]
+    fn sources_that_are_not_copied_yet() {
+        let s = setup();
+        for dir in ["dir", "dir/sub"] {
+            mkdir(&s.a.join(dir.as_bytes()));
+        }
+        for file in ["dir/1", "dir/sub/2", "dir/sub/3", "dir2", "taken"] {
+            put(&s.a.join(file.as_bytes()), b"new");
+        }
+        put(&s.target("taken"), b"old");
+        let gate = Arc::<Gate>::default();
+        let _opens = Opens(gate.clone());
+        let waits = gate.clone();
+        let q = queue(move |_| {
+            waits.pass();
+            plain(LocalFs)
+        });
+        let uncopied = q.uncopied();
+        let count = |host: &str, dir, names: &[&str]| {
+            let path = |n: &&str| (s.a.join(n.as_bytes()), true);
+            uncopied(host, dir, &names.iter().map(path).collect::<Vec<_>>())
+        };
+        let up = Direction::Upload;
+        assert_eq!(count("h", up, &["dir"]), 0);
+        let sources = [("dir", true), ("dir2", false), ("taken", false)];
+        s.upload(&q, sources.map(|(n, d)| (s.a.join(n.as_bytes()), d)).into());
+        // Whole names, and what is not listed yet counts as one.
+        assert_eq!(count("h", up, &["dir"]), 1);
+        assert_eq!(count("h", up, &["dir2"]), 1);
+        assert_eq!(count("h", up, &["dir", "taken", "dir2"]), 3);
+        assert_eq!(count("h", up, &["di", "dir3", "1", "taken/x"]), 0);
+        // It would be missing from the folder.
+        assert_eq!(count("h", up, &["dir/sub"]), 1);
+        assert_eq!(count("h", up, &["dir/sub", "dir/1"]), 1);
+        // This computer is the same for all hosts, a server is not.
+        assert_eq!(count("other", up, &["dir"]), 1);
+        assert_eq!(count("h", Direction::Download, &["dir"]), 0);
+        s.download(&q, vec![(s.a.join(b"dir2"), false)]);
+        assert_eq!(count("h", Direction::Download, &["dir2"]), 1);
+        assert_eq!(count("other", Direction::Download, &["dir2"]), 0);
+        q.cancel(q.items()[3].id);
+        assert_eq!(count("h", Direction::Download, &["dir2"]), 0);
+
+        gate.open();
+        settle(&q);
+        // Copied, except for the one with a question.
+        assert_eq!(count("h", up, &["dir", "dir2"]), 0);
+        assert_eq!(count("h", up, &["taken"]), 1);
+        answer(&q, "taken", Answer::Skip, false);
+        assert_eq!(count("h", up, &["taken"]), 0);
+    }
+
+    /// Inside of a folder that has been listed.
+    #[test]
+    fn listed_sources_that_are_not_copied_yet() {
+        let s = setup();
+        mkdir(&s.a.join(b"dir"));
+        mkdir(&s.target("dir"));
+        let names: Vec<String> = (0..5).map(|i| format!("dir/{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        s.sources(&names);
+        for name in &names {
+            put(&s.target(name), b"old");
+        }
+        let q = local_queue();
+        s.upload(&q, vec![(s.a.join(b"dir"), true)]);
+        assert!(settle(&q).iter().all(asks));
+        let uncopied = q.uncopied();
+        let count = |name: &str| {
+            uncopied(
+                "h",
+                Direction::Upload,
+                &[(s.a.join(name.as_bytes()), false)],
+            )
+        };
+        assert_eq!(count("dir"), 5);
+        assert_eq!(count("dir/3"), 1);
+        answer(&q, "3", Answer::Replace, false);
+        settle(&q);
+        assert_eq!((count("dir"), count("dir/3")), (4, 0));
     }
 
     #[test]

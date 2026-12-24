@@ -354,6 +354,7 @@ keys! {
     fm_on_host,
     fm_on_this_computer,
     fm_marks_kept,
+    fm_uncopied,
     fm_too_small,
     fm_all_hidden,
     fm_more,
@@ -639,6 +640,12 @@ pub fn speaking<T>(code: &str, act: impl FnOnce() -> T) -> T {
     let result = act();
     SPOKEN.set(None);
     result
+}
+
+/// For tests: the codes of all bundled languages.
+#[cfg(test)]
+pub fn bundled() -> impl Iterator<Item = &'static str> {
+    embedded::EMBEDDED.iter().map(|(code, _)| *code)
 }
 
 fn locale() -> &'static Locale {

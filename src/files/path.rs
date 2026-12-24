@@ -40,6 +40,13 @@ impl FsPath {
         path.rsplit(|&b| b == b'/').next().unwrap_or(path)
     }
 
+    /// The path itself and all folders it is in, except for a root.
+    pub fn with_parents(&self) -> impl Iterator<Item = &[u8]> {
+        let path = self.trimmed();
+        let slashes = (1..path.len()).filter(|&i| path[i] == b'/');
+        slashes.chain([path.len()]).map(|end| &path[..end])
+    }
+
     pub fn display(&self) -> String {
         display_name(&self.0)
     }
@@ -215,6 +222,18 @@ mod tests {
         assert_eq!(p("C:/a").parent(), Some(p("C:/")));
         assert_eq!(p("C:/a/b").parent(), Some(p("C:/a")));
         assert!(p("a").parent().is_none());
+    }
+
+    #[test]
+    fn with_parents_goes_by_whole_names() {
+        let all = |s: &str| {
+            let path = p(s);
+            let texts = path.with_parents().map(|b| String::from_utf8(b.to_vec()));
+            texts.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(all("/a/bc/d"), ["/a", "/a/bc", "/a/bc/d"]);
+        assert_eq!(all("/a/bc/"), ["/a", "/a/bc"]);
+        assert_eq!(all("C:/a"), ["C:", "C:/a"]);
     }
 
     #[test]
