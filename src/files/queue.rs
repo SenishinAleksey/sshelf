@@ -44,6 +44,8 @@ pub enum Question {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Waiting,
+    /// To be started again after the login with this number.
+    LoggingIn(u64),
     Copying,
     Asking(Question),
     /// Copied, perhaps with a warning.
@@ -54,8 +56,9 @@ pub enum State {
         message: String,
         /// A temporary file that is, or may be, still there.
         leftover: Option<FsPath>,
-        /// The host has to be logged in to in the terminal before a retry.
-        needs_login: bool,
+        /// It was lost or could not be made. Has nothing to do with the item itself, so
+        /// a retry is for everything of the host that failed like this.
+        no_connection: bool,
     },
     Cancelled,
 }
@@ -63,7 +66,11 @@ pub enum State {
 impl State {
     /// Whether nothing more will happen without a retry.
     fn ended(&self) -> bool {
-        !matches!(self, State::Waiting | State::Copying | State::Asking(_))
+        let goes_on = matches!(
+            self,
+            State::Waiting | State::LoggingIn(_) | State::Copying | State::Asking(_)
+        );
+        !goes_on
     }
 }
 
@@ -426,8 +433,10 @@ struct Items {
     /// By `Stage`.
     waiting: [BTreeMap<Key, u64>; 3],
     asking: BTreeMap<Key, u64>,
-    /// How many are waiting, asking or being copied, by host.
+    /// How many have not ended, by host.
     unfinished: HashMap<String, usize>,
+    /// How many wait for a login, by its number.
+    logging_in: HashMap<u64, usize>,
     /// How many are waiting or being copied, and the sum of their sizes.
     active: usize,
     active_bytes: u64,
@@ -502,7 +511,7 @@ impl Items {
         let index = match item.state {
             State::Waiting => Some(&mut self.waiting[slot.stage() as usize]),
             State::Asking(_) => Some(&mut self.asking),
-            State::Copying => None,
+            State::Copying | State::LoggingIn(_) => None,
             _ => return,
         };
         if let Some(index) = index {
@@ -520,7 +529,14 @@ impl Items {
         if *unfinished == 0 {
             self.unfinished.remove(&item.host);
         }
-        if !matches!(item.state, State::Asking(_)) {
+        if let State::LoggingIn(login) = item.state {
+            let waiting = self.logging_in.entry(login).or_default();
+            step(waiting);
+            if *waiting == 0 {
+                self.logging_in.remove(&login);
+            }
+        }
+        if matches!(item.state, State::Waiting | State::Copying) {
             step(&mut self.active);
             match add {
                 true => self.active_bytes += item.size,
@@ -635,14 +651,14 @@ impl Items {
             Ok(ended) => ended,
             Err(CopyError { error, leftover }) => {
                 let message = error.to_string();
-                if matches!(error, FsError::Disconnected(_)) {
-                    self.fail_waiting(&current.host, &message, false);
+                let no_connection = matches!(error, FsError::Disconnected(_));
+                if no_connection {
+                    self.fail_waiting(&current.host, &message);
                 }
-                let needs_login = false;
                 let state = State::Failed {
                     message,
                     leftover,
-                    needs_login,
+                    no_connection,
                 };
                 return self.set_state(id, state);
             }
@@ -722,14 +738,14 @@ impl Items {
         self.slots.remove(&id);
     }
 
-    fn fail_waiting(&mut self, host: &str, message: &str, needs_login: bool) {
+    fn fail_waiting(&mut self, host: &str, message: &str) {
         let ids = self.waiting.iter().flat_map(|index| index.values());
         let same = |id: &u64| self.slots.get(id).is_some_and(|s| s.item.host == host);
         for id in ids.copied().filter(same).collect::<Vec<_>>() {
             let state = State::Failed {
                 message: message.to_string(),
                 leftover: None,
-                needs_login,
+                no_connection: true,
             };
             self.set_state(id, state);
         }
@@ -741,16 +757,16 @@ impl Items {
         if !self.is_current(job.attempt) {
             return;
         }
-        let (message, needs_login) = match e {
-            ConnectError::NeedsTerminal => (tr!(cp_needs_login).into(), true),
-            ConnectError::Failed(why) => (why, false),
+        let message = match e {
+            ConnectError::NeedsTerminal => tr!(cp_needs_login).into(),
+            ConnectError::Failed(why) => why,
         };
-        self.fail_waiting(&job.host, &message, needs_login);
+        self.fail_waiting(&job.host, &message);
         self.current = None;
         let state = State::Failed {
             message,
             leftover: None,
-            needs_login,
+            no_connection: true,
         };
         self.set_state(job.id, state);
     }
@@ -795,7 +811,9 @@ impl Items {
     /// Returns the attempt that has been told to stop, if it was not before.
     fn cancel(&mut self, id: u64) -> Option<u64> {
         match self.slots.get(&id)?.item.state {
-            State::Waiting | State::Asking(_) => self.set_state(id, State::Cancelled),
+            State::Waiting | State::LoggingIn(_) | State::Asking(_) => {
+                self.set_state(id, State::Cancelled);
+            }
             State::Copying => {
                 let current = self.current.as_ref()?;
                 if current.attached {
@@ -814,7 +832,11 @@ impl Items {
     fn cancel_all(&mut self) -> Option<u64> {
         let indexes = self.waiting.iter().chain([&self.asking]);
         let ids: Vec<u64> = indexes.flat_map(|index| index.values().copied()).collect();
-        for id in ids {
+        let logging_in = match self.logging_in.is_empty() {
+            true => Vec::new(),
+            false => self.all(|s| matches!(s.state, State::LoggingIn(_))),
+        };
+        for id in ids.into_iter().chain(logging_in) {
             self.cancel(id);
         }
         let current = self.current.as_ref()?.id;
@@ -829,29 +851,62 @@ impl Items {
         Some(kill)
     }
 
-    fn retry(&mut self, id: u64) {
-        let ended = |s: &Slot| matches!(s.item.state, State::Failed { .. } | State::Cancelled);
+    fn all(&self, which: impl Fn(&Item) -> bool) -> Vec<u64> {
+        let slots = self.slots.iter().filter(|(_, s)| which(&s.item));
+        slots.map(|(id, _)| *id).collect()
+    }
+
+    /// Lets the item, if it has failed or was cancelled, wait for the login, after which
+    /// it starts over. If there was no connection, everything of the host that failed
+    /// because of that goes with it. `false` if there is nothing to wait for the login.
+    fn retry_after(&mut self, id: u64, login: u64) -> bool {
         // Nobody would copy it after `stop`.
-        if !self.stop && self.slots.get(&id).is_some_and(ended) {
-            self.update(id, Slot::start_over);
+        let Some(item) = self.slots.get(&id).map(|s| &s.item).filter(|_| !self.stop) else {
+            return false;
+        };
+        let cut_off = |i: &Item| {
+            matches!(
+                i.state,
+                State::Failed {
+                    no_connection: true,
+                    ..
+                }
+            )
+        };
+        let ids = match &item.state {
+            _ if cut_off(item) => self.all(|i| cut_off(i) && i.host == item.host),
+            State::Failed { .. } | State::Cancelled => vec![id],
+            _ => return false,
+        };
+        self.start_over(ids, State::LoggingIn(login));
+        true
+    }
+
+    fn start_over(&mut self, ids: Vec<u64>, state: State) {
+        let batches: HashSet<u64> = ids.iter().map(|id| self.slots[id].item.batch).collect();
+        // The targets may be others by now: nothing is replaced without asking again.
+        self.answers.retain(|(batch, _), a| {
+            !batches.contains(batch) || matches!(a, Answer::Skip | Answer::AutoNumber)
+        });
+        for id in ids {
+            self.update(id, |s| {
+                s.start_over();
+                s.item.state = state.clone();
+            });
         }
     }
 
-    /// Everything of the host that has been waiting for a login.
-    fn retry_logins(&mut self, host: &str) {
-        let waits = |s: &Slot| {
-            let failed = matches!(
-                s.item.state,
-                State::Failed {
-                    needs_login: true,
-                    ..
-                }
-            );
-            failed && s.item.host == host
-        };
-        let slots = self.slots.iter().filter(|(_, s)| waits(s));
-        for id in slots.map(|(id, _)| *id).collect::<Vec<_>>() {
-            self.retry(id);
+    fn login_ended(&mut self, login: u64, result: Result<(), String>) {
+        for id in self.all(|i| i.state == State::LoggingIn(login)) {
+            let state = match &result {
+                Ok(()) => State::Waiting,
+                Err(why) => State::Failed {
+                    message: why.clone(),
+                    leftover: None,
+                    no_connection: true,
+                },
+            };
+            self.set_state(id, state);
         }
     }
 
@@ -1100,7 +1155,8 @@ impl Queue {
         self.shared.lock().progress(Instant::now())
     }
 
-    /// How many are waiting, being copied or waiting for an answer.
+    /// How many have not ended: they wait for their turn, a login or an answer, or are
+    /// being copied.
     pub fn unfinished(&self, host: Option<&str>) -> usize {
         let st = self.shared.lock();
         match host {
@@ -1128,14 +1184,30 @@ impl Queue {
         }
     }
 
-    /// Starts again what has failed or was cancelled.
+    /// Starts one item again, if it has failed or was cancelled.
+    #[cfg(test)]
     pub fn retry(&self, id: u64) {
-        self.change(|st| st.retry(id));
+        self.change(|st| {
+            let ended = |s: &Slot| matches!(s.item.state, State::Failed { .. } | State::Cancelled);
+            if !st.stop && st.slots.get(&id).is_some_and(ended) {
+                st.start_over(vec![id], State::Waiting);
+            }
+        });
     }
 
-    /// Starts again everything that failed because the host needs a login.
-    pub fn retry_logins(&self, host: &str) {
-        self.change(|st| st.retry_logins(host));
+    /// See `Items::retry_after`. To be followed by `login_ended`.
+    pub fn retry_after(&self, id: u64, login: u64) -> bool {
+        self.change(|st| st.retry_after(id, login))
+    }
+
+    /// Whether an item still waits for this login.
+    pub fn needs_login(&self, login: u64) -> bool {
+        self.shared.lock().logging_in.contains_key(&login)
+    }
+
+    /// Starts what has been waiting for the login, or tells there why it failed.
+    pub fn login_ended(&self, login: u64, result: Result<(), String>) {
+        self.change(|st| st.login_ended(login, result));
     }
 
     /// Removes everything that is not `unfinished`, failures included.
@@ -2054,7 +2126,7 @@ mod tests {
                 State::Failed {
                     message,
                     leftover,
-                    needs_login: false,
+                    no_connection: true,
                 } => {
                     assert!(message.contains("lost"), "{message}");
                     assert_eq!(leftover.is_some(), name == "a1");
@@ -2074,6 +2146,65 @@ mod tests {
         assert_eq!(item(&q, "a2").state, DONE);
         failure(&item(&q, "a3"));
         assert_eq!(*connects.lock().unwrap(), ["a", "b", "a"]);
+    }
+
+    #[test]
+    fn retry_after_a_login() {
+        let s = setup();
+        let (q, faults) = faulty_queue();
+        put(&s.target("2"), b"old");
+        let lost = FsError::Disconnected("lost".into());
+        s.upload(&q, vec![(s.a.join(b"missing"), false)]);
+        settle(&q);
+        faults.lock().unwrap().fail_write_after = Some((0, lost));
+        s.upload(&q, s.sources(&["1", "2", "3"]));
+        settle(&q);
+        q.cancel_all();
+        let ids = ["missing", "1", "2", "3"].map(|n| item(&q, n).id);
+        *faults.lock().unwrap() = Faults::default();
+        let waits = |login| {
+            let items = q.items().into_iter();
+            let items = items.filter(move |i| i.state == State::LoggingIn(login));
+            items.map(|i| i.id).collect::<Vec<_>>()
+        };
+        // Not about the connection: alone.
+        assert!(q.retry_after(ids[0], 1));
+        assert_eq!(waits(1), ids[..1]);
+        assert!(q.needs_login(1) && !q.needs_login(2));
+        assert!(!q.retry_after(ids[0], 2), "it waits already");
+        q.cancel(ids[0]);
+        assert!(!q.needs_login(1));
+        q.login_ended(1, Ok(()));
+        assert_eq!(item(&q, "missing").state, State::Cancelled);
+
+        // What the connection took with it: together, and without the one before.
+        let lost: Vec<u64> = {
+            let failed = |i: &Item| matches!(i.state, State::Failed { .. });
+            q.items()
+                .iter()
+                .filter(|i| failed(i))
+                .map(|i| i.id)
+                .collect()
+        };
+        assert!(lost.len() >= 2 && lost.contains(&ids[1]));
+        assert!(q.retry_after(ids[1], 2));
+        assert_eq!(waits(2), lost);
+        assert_eq!(q.unfinished(Some("h")), lost.len());
+        q.login_ended(2, Err("no route".into()));
+        assert_eq!(failure(&item(&q, "1")), "no route");
+        assert!(item(&q, "1").leftover.is_some());
+        assert!(q.retry_after(ids[1], 3));
+        assert_eq!(waits(3), lost);
+        q.login_ended(2, Ok(()));
+        assert_eq!(waits(3), lost, "that was another login");
+        q.login_ended(3, Ok(()));
+        settle(&q);
+        assert_eq!(item(&q, "1").state, DONE);
+        assert_eq!(get(&s.target("2")), b"old");
+
+        q.retry_after(ids[0], 4);
+        q.cancel_all();
+        assert_eq!((q.unfinished(None), q.needs_login(4)), (0, false));
     }
 
     #[test]
@@ -2099,12 +2230,13 @@ mod tests {
                         State::Failed {
                             message,
                             leftover: None,
-                            needs_login,
+                            no_connection,
                         },
                         e,
                     ) => {
-                        assert_eq!(needs_login, *e == ConnectError::NeedsTerminal);
-                        assert!(needs_login || message == "no \x1b route");
+                        assert!(no_connection);
+                        let own = *e == ConnectError::NeedsTerminal;
+                        assert!(own || message == "no \x1b route");
                     }
                     other => panic!("{other:?}"),
                 }
@@ -2136,12 +2268,16 @@ mod tests {
         assert!(asks(&i));
         assert_eq!(i.to, s.target("1"));
 
-        // But not the answer for the whole batch.
+        // The one for the whole batch too: it was about what was there then.
         answer(&q, "1", Answer::Replace, true);
         settle(&q);
         assert_eq!(failure(&item(&q, "1")), "full");
         faults.lock().unwrap().fail_write_after = None;
         q.retry(id);
+        settle(&q);
+        assert!(asks(&item(&q, "1")));
+        assert_eq!(get(&s.target("1")), b"old");
+        answer(&q, "1", Answer::Replace, true);
         settle(&q);
         assert_eq!(item(&q, "1").state, DONE);
         assert_eq!(get(&s.target("1")), b"1");

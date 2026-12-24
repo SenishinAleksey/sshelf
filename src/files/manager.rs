@@ -6,7 +6,7 @@ use super::local::LocalFs;
 use super::pane::{Pane, Problem, RowRef, SortBy, is_folder};
 use super::path::{FsPath, display_name, valid_local_name, valid_name};
 use super::queue::{Connection, Direction};
-use super::reading::{Reading, TIME_TO_READ};
+use super::reading::{HELD, Reading, TIME_TO_READ};
 use super::worker::{Cmd, Reply, Worker};
 use crate::i18n::{Noun, count as counted};
 use crate::input::TextArea;
@@ -42,9 +42,10 @@ pub enum FilesMsg {
         host: String,
         result: Result<(), ConnectError>,
     },
-    /// Asked for by the queue, see `queue_window::log_in`.
+    /// Asked for by the queue, see `QueueLogins`.
     QueueLogin {
         host: String,
+        number: u64,
         result: Result<(), ConnectError>,
     },
 }
@@ -202,7 +203,6 @@ pub type LogIn = Box<dyn FnOnce() -> Result<(), ConnectError> + Send>;
 
 /// How long a listing may take before the user is offered to start anew.
 const PATIENCE: Duration = Duration::from_secs(3);
-pub(super) const CRASHED: &str = "internal error";
 
 pub struct Manager {
     pub id: u64,
@@ -225,6 +225,9 @@ pub struct Manager {
     /// When counting or deleting ended, or the last key ignored because of that. Esc
     /// and Enter that come soon after it could have been meant for that.
     ended: Option<Instant>,
+    /// The last `c`, if it copied something or was ignored after that. It cleared the
+    /// marks, so the next one is for something else.
+    copied: Option<Instant>,
 }
 
 /// The link of a pane to its thread, and where the pane was last drawn.
@@ -318,6 +321,7 @@ impl Manager {
             last_request: 0,
             reading: Reading::default(),
             ended: None,
+            copied: None,
         }
     }
 
@@ -350,7 +354,7 @@ impl Manager {
             worker,
             reply,
         };
-        let crash = FsError::Disconnected(CRASHED.into());
+        let crash = FsError::Disconnected(tr!(fm_crashed).into());
         let reporter = Reporter {
             out,
             crashed: Some(msg(Reply::OpFailed(crash))),
@@ -377,7 +381,7 @@ impl Manager {
         };
         let reporter = Reporter {
             out: self.out.clone(),
-            crashed: Some(msg(Err(ConnectError::Failed(CRASHED.into())))),
+            crashed: Some(msg(Err(ConnectError::Failed(tr!(fm_crashed).into())))),
         };
         std::thread::spawn(move || reporter.send(msg(log_in())));
     }
@@ -951,6 +955,7 @@ impl Manager {
         for name in names {
             marks.remove(&name);
         }
+        self.copied = Some(Instant::now());
         Action::Copy { dir, sources, dest }
     }
 
@@ -977,6 +982,14 @@ impl Manager {
             && self.ended.is_some_and(|t| t.elapsed() < TIME_TO_READ)
         {
             self.ended = Some(Instant::now());
+            return Action::Stay;
+        }
+        let copied = self.copied.take();
+        if k.code == KeyCode::Char('c')
+            && !has_modifier(k)
+            && copied.is_some_and(|t| t.elapsed() < HELD)
+        {
+            self.copied = Some(Instant::now());
             return Action::Stay;
         }
         // One that comes while a dialog is open stays until that is closed.
@@ -1670,7 +1683,7 @@ mod tests {
             panic!("not about the login");
         };
         assert_eq!(host, "web-1");
-        assert_eq!(result, Err(ConnectError::Failed(CRASHED.into())));
+        assert_eq!(result, Err(ConnectError::Failed(tr!(fm_crashed).into())));
     }
 
     #[test]
@@ -2515,6 +2528,21 @@ mod tests {
         assert_eq!(press(&mut m, "c"), Action::Stay);
     }
 
+    /// The first press clears the marks, and the next one would copy what happens to be
+    /// under the cursor.
+    #[test]
+    fn held_c_copies_once() {
+        let mut m = still();
+        press(&mut m, "j ");
+        assert!(matches!(press(&mut m, "c"), Action::Copy { .. }));
+        for _ in 0..50 {
+            assert_eq!(press(&mut m, "c"), Action::Stay);
+        }
+        // After any other key it is a new decision.
+        key(&mut m, KeyCode::Down);
+        assert!(matches!(press(&mut m, "c"), Action::Copy { .. }));
+    }
+
     #[test]
     fn copy_needs_a_connection() {
         for link in [Remote::Connecting, Remote::Failed("gone".into())] {
@@ -2564,6 +2592,11 @@ mod tests {
         );
         assert!(text(&m).contains("not shown"), "{}", text(&m));
         assert_eq!(m.local.marks.len(), 1);
+        // A held key does not take the text away.
+        assert_eq!(press(&mut m, "c"), Action::Stay);
+        assert!(text(&m).contains("not shown"), "{}", text(&m));
+        // A second later it is a new press.
+        m.copied = m.copied.and_then(|t| t.checked_sub(HELD));
         assert_eq!(press(&mut m, "c"), Action::Stay);
         assert!(text(&m).contains("Nothing to copy"), "{}", text(&m));
     }

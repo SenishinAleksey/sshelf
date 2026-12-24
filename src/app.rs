@@ -1,11 +1,12 @@
 //! Application state and input handling. Drawing lives in `ui.rs`.
 
 use crate::files::fs::FsError;
-use crate::files::manager::{Action, FilesMsg, Manager, safe};
-use crate::files::path::{FsPath, display_name};
+use crate::files::manager::{Action, FilesMsg, LogIn, Manager};
+use crate::files::path::FsPath;
 use crate::files::queue::{Connection, Item, Queue, SshConnector, State};
+use crate::files::queue_login::{Next, QueueLogins};
 use crate::files::queue_view::target_place;
-use crate::files::queue_window::{self, QueueAction, QueueView};
+use crate::files::queue_window::{QueueAction, QueueView};
 use crate::form::{FKey, HostForm, Kind};
 use crate::input::TextArea;
 use crate::keys::{self, Key};
@@ -25,7 +26,7 @@ use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -137,8 +138,8 @@ pub struct External {
 pub enum Login {
     /// For the file manager on the screen.
     Manager(String),
-    /// To try again what the queue could not copy.
-    Queue(String),
+    /// To try again what the queue could not copy, with the number of the login.
+    Queue(String, u64),
 }
 
 pub struct App {
@@ -169,8 +170,7 @@ pub struct App {
     pub queue: Queue,
     /// The hosts that may have a connection, or a login in progress.
     connected: BTreeSet<String>,
-    /// Those being logged in to before the queue tries again.
-    queue_logins: HashSet<String>,
+    queue_logins: QueueLogins,
     /// Something was being copied, or asked about, the last time we looked.
     copying: bool,
     files_tx: Sender<FilesMsg>,
@@ -236,7 +236,7 @@ impl App {
             queue: Queue::new(Box::new(SshConnector(sessions.clone()))),
             sessions,
             connected: BTreeSet::new(),
-            queue_logins: HashSet::new(),
+            queue_logins: QueueLogins::default(),
             copying: false,
             files_tx,
             files_rx,
@@ -1423,8 +1423,7 @@ impl App {
 
     /// `open` is the host of the file manager, if there is one.
     fn close_unused(&mut self, open: Option<&str>) {
-        let unfinished =
-            |h: &str| self.queue.unfinished(Some(h)) > 0 || self.queue_logins.contains(h);
+        let unfinished = |h: &str| self.queue.unfinished(Some(h)) > 0;
         for host in hosts_to_close(open, &self.connected, unfinished) {
             self.sessions.close(&host);
             self.connected.remove(&host);
@@ -1459,66 +1458,51 @@ impl App {
         self.copying = copying;
     }
 
-    /// Starts the item again. If it was the login that failed, first logs in, and then
-    /// starts everything that waits for that.
     fn retry(&mut self, v: &mut QueueView, item: &Item) {
-        let host = &item.host;
-        self.connected.insert(host.clone());
-        let needs_login = matches!(
-            item.state,
-            State::Failed {
-                needs_login: true,
-                ..
-            }
-        );
-        if !needs_login {
-            self.copying = true;
-            return self.queue.retry(item.id);
-        }
-        v.logins.insert(host.clone());
-        self.set_status(tr!(st_logging_in, shown(host)), Level::Info);
-        if self.queue_logins.insert(host.clone()) {
-            let ticket = self.sessions.ticket(host);
-            let log_in = Box::new(move || ticket.ensure());
-            queue_window::log_in(host.clone(), log_in, self.files_tx.clone());
-        }
-    }
-
-    /// There is a connection to the host again.
-    fn retry_logins(&mut self, host: &str) {
+        self.connected.insert(item.host.clone());
         self.copying = true;
-        self.status = None;
-        self.queue.retry_logins(host);
+        let log_in = || -> LogIn {
+            let ticket = self.sessions.ticket(&item.host);
+            Box::new(move || ticket.ensure())
+        };
+        let logins = &mut self.queue_logins;
+        let number = logins.retry(&self.queue, item, log_in, &self.files_tx);
+        v.logins.extend(number);
     }
 
-    fn on_queue_login(&mut self, host: String, result: Result<(), ConnectError>) {
-        match result {
-            Ok(()) => self.retry_logins(&host),
-            Err(ConnectError::Failed(why)) => {
-                let text = format!("{}: {}", shown(&host), safe(&why));
-                self.set_status(text, Level::Error);
-            }
-            // Only for the window where the user asked for it, and not while they type
-            // something that ssh would take for the password.
-            Err(ConnectError::NeedsTerminal) => match &self.mode {
-                Mode::Queue(v)
-                    if v.logins.contains(&host) && v.is_plain() && self.pending.is_none() =>
-                {
-                    self.status = None;
-                    self.pending = Some(External {
-                        argv: self.sessions.login_argv(&host),
-                        title: host.clone(),
-                        pause: false,
-                        session: false,
-                        login: Some(Login::Queue(host)),
-                    });
-                    // Until the login has ended.
-                    return;
-                }
-                _ => self.set_status(tr!(st_login_needed, shown(&host)), Level::Warn),
-            },
+    fn on_queue_login(&mut self, host: String, number: u64, result: Result<(), ConnectError>) {
+        // Only for the window where the user asked for it, and not while they type
+        // something that ssh would take for the password.
+        let may_ask = match &self.mode {
+            Mode::Queue(v) => v.logins.contains(&number) && v.is_plain() && self.pending.is_none(),
+            _ => false,
+        };
+        let logins = &mut self.queue_logins;
+        let next = logins.ended(&self.queue, &host, number, result, may_ask);
+        if next == Next::Terminal {
+            self.status = None;
+            self.pending = Some(External {
+                argv: self.sessions.login_argv(&host),
+                title: host.clone(),
+                pause: false,
+                session: false,
+                login: Some(Login::Queue(host, number)),
+            });
+        } else {
+            self.tell(next);
         }
-        self.queue_logins.remove(&host);
+    }
+
+    /// Why what waited for a login was not copied.
+    fn tell(&mut self, next: Next) {
+        let (text, level) = match next {
+            Next::Nothing | Next::Terminal => return,
+            Next::Tell(text) => (text, Level::Error),
+            Next::TellNeeded(text) => (text, Level::Warn),
+        };
+        self.set_status(text, level);
+        // This says more than the number of failures, see `watch_queue`.
+        self.copying = false;
     }
 
     /// Cancels all copying before sshelf exits, and waits for that. Returns what the
@@ -1553,7 +1537,11 @@ impl App {
                     m.on_reply(side, worker, reply);
                 }
             }
-            FilesMsg::QueueLogin { host, result } => self.on_queue_login(host, result),
+            FilesMsg::QueueLogin {
+                host,
+                number,
+                result,
+            } => self.on_queue_login(host, number, result),
             FilesMsg::Login {
                 manager,
                 host,
@@ -1891,14 +1879,10 @@ impl App {
                 Some(m) => m.fail(tr!(fm_login_failed)),
                 None => {}
             }
-        } else if let Some(Login::Queue(host)) = &ext.login {
-            self.queue_logins.remove(host);
-            if ok {
-                self.retry_logins(host);
-            } else {
-                let text = format!("{}: {}", shown(host), tr!(fm_login_failed));
-                self.set_status(text, Level::Error);
-            }
+        } else if let Some(Login::Queue(host, number)) = &ext.login {
+            let logins = &mut self.queue_logins;
+            let next = logins.terminal_ended(&self.queue, host, *number, ok);
+            self.tell(next);
         } else if ext.session {
             if code == Some(255) {
                 self.set_status(tr!(st_conn_failed, ext.title), Level::Error);
@@ -1942,11 +1926,6 @@ fn hosts_to_close(
 ) -> Vec<String> {
     let unused = |h: &&String| open_manager != Some(h.as_str()) && !unfinished(h);
     connected.iter().filter(unused).cloned().collect()
-}
-
-/// A host as it can be drawn.
-fn shown(host: &str) -> String {
-    display_name(host.as_bytes())
 }
 
 /// Over a connection that is there.
@@ -2485,7 +2464,7 @@ mod tests {
         assert!(b.app.connected.contains("web-1"));
         b.wait("the terminal is asked for", |a| a.pending.is_some());
         let ext = b.app.pending.take().unwrap();
-        assert_eq!(ext.login, Some(Login::Queue("web-1".into())));
+        assert_eq!(ext.login, Some(Login::Queue("web-1".into(), 1)));
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(5));
             b.app.tick();
@@ -2597,6 +2576,38 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_a_login_is_shown() {
+        let mut b = lost(NO_ROUTE, SILENT);
+        b.type_keys("r");
+        assert_eq!(b.draw().matches("logging in").count(), 2);
+        b.type_keys("d");
+        let screen = b.draw();
+        assert_eq!(screen.matches("logging in").count(), 1);
+        assert!(screen.contains("cancelled"));
+        // It is not finished: quitting asks.
+        b.press(KeyCode::Esc);
+        b.type_keys("q");
+        assert!(b.draw().contains("Unfinished copies: 1"));
+    }
+
+    #[test]
+    fn unknown_total_is_marked() {
+        let mut b = copying_bench();
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let (closed, waits) = (gate.lock().unwrap(), gate.clone());
+        b.app.queue = Queue::new(Box::new(Connect(move |_: &str| {
+            drop(waits.lock());
+            Ok(this_machine())
+        })));
+        b.type_keys("jc");
+        assert!(b.draw().contains("~0%"));
+        b.press(KeyCode::Esc);
+        assert!(b.draw().contains("↑↓ ~0%"));
+        drop(closed);
+        b.copied();
+    }
+
+    #[test]
     fn progress_is_on_every_screen() {
         let mut b = copying_bench();
         b.copy_a_taken_name();
@@ -2615,5 +2626,159 @@ mod tests {
         assert!(b.draw().contains("Q queue"));
         b.type_keys("?");
         assert!(b.draw().contains("queue of copies"));
+    }
+
+    const NO_ROUTE: &str = "ssh: connect to host web-1 port 22: No route to host";
+
+    /// Two files that could not be copied because of what ssh `said`, with the window of
+    /// the queue open. From now on ssh is `then`.
+    fn lost(said: &str, then: &str) -> Bench {
+        let mut b = bench(said);
+        for name in ["one", "two"] {
+            b.add("web-1", name);
+        }
+        b.wait("it fails", |a| a.queue.failed() == 2);
+        script(&b.ssh, then);
+        b.type_keys("Q");
+        b.draw();
+        b
+    }
+
+    impl Bench {
+        fn add(&mut self, host: &str, name: &str) {
+            let source = fs_path(&self._dir.path().join(name));
+            let sources = vec![(source, false)];
+            let dest = fs_path(self._dir.path());
+            // As `Action::Copy` does.
+            self.app.queue.add(host, Direction::Upload, sources, dest);
+            self.app.connected.insert(host.into());
+        }
+
+        fn starts(&self) -> Vec<i32> {
+            let pids = std::fs::read_to_string(self._dir.path().join("pids"));
+            let pids = pids.unwrap_or_default();
+            pids.lines().map(|l| l.parse().unwrap()).collect()
+        }
+
+        fn ticks(&mut self, n: usize) {
+            for _ in 0..n {
+                std::thread::sleep(Duration::from_millis(5));
+                self.app.tick();
+            }
+        }
+    }
+
+    /// An ssh that never answers and tells who it is.
+    const SILENT: &str = "echo $$ >> ${0%/*}/pids; exec sleep 60";
+
+    fn runs(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks the process.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn one_r_is_enough_after_a_lost_connection() {
+        let mut b = lost(NO_ROUTE, &saying(REFUSED));
+        // The user did not want this one.
+        b.add("web-1", "three");
+        let third = b.app.queue.items()[2].id;
+        b.app.queue.cancel(third);
+        b.type_keys("r");
+        b.wait("the terminal is asked for", |a| a.pending.is_some());
+        let states: Vec<_> = b.app.queue.items().into_iter().map(|i| i.state).collect();
+        assert_eq!(states[2], State::Cancelled);
+        assert!(
+            !states[..2]
+                .iter()
+                .any(|s| matches!(s, State::Failed { .. }))
+        );
+
+        // And so it is for one that was cancelled.
+        let mut b = lost(NO_ROUTE, &saying(REFUSED));
+        b.app.queue.clear_finished();
+        b.add("web-1", "three");
+        b.app.queue.cancel_all();
+        b.draw();
+        b.type_keys("r");
+        b.wait("the terminal is asked for", |a| a.pending.is_some());
+    }
+
+    #[test]
+    fn unneeded_login_of_the_queue_ends() {
+        for keys in ["dd", "Dy", "DyC"] {
+            let mut b = lost(REFUSED, SILENT);
+            b.type_keys("r");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while b.starts().is_empty() {
+                assert!(Instant::now() < deadline, "ssh was not started");
+                b.ticks(1);
+            }
+            match keys {
+                "dd" => {
+                    b.type_keys("d");
+                    b.ticks(5);
+                    assert!(runs(b.starts()[0]), "the other one still needs it");
+                    b.type_keys("jd");
+                }
+                keys => b.type_keys(keys),
+            }
+            b.press(KeyCode::Esc);
+            let pids = b.starts();
+            b.wait("ssh is gone", |_| !pids.iter().any(|p| runs(*p)));
+            assert!(b.app.connected.is_empty(), "{keys}");
+            assert!(b.app.pending.is_none());
+        }
+        // Only leaving the window changes nothing.
+        let mut b = lost(REFUSED, SILENT);
+        b.type_keys("rC");
+        b.press(KeyCode::Esc);
+        b.wait("ssh runs", |a| a.connected.contains("web-1"));
+        b.ticks(40);
+        assert!(runs(b.starts()[0]) && b.starts().len() == 1);
+        assert_eq!(b.app.queue.unfinished(Some("web-1")), 2);
+    }
+
+    /// The manager keeps the login going, so it does end, but too late for the queue.
+    #[test]
+    fn terminal_is_not_taken_for_nothing() {
+        let wait = "while ! [ -e ${0%/*}/go ]; do sleep 0.01; done";
+        let mut b = lost(REFUSED, &format!("{wait}; {}", saying(REFUSED)));
+        b.press(KeyCode::Esc);
+        b.type_keys("xQ");
+        b.draw();
+        b.type_keys("rDy");
+        std::fs::write(b._dir.path().join("go"), "").unwrap();
+        b.wait("the login fails", |a| match &a.mode {
+            Mode::Queue(v) => matches!(v.back.as_ref().unwrap().link, Remote::Failed(_)),
+            _ => false,
+        });
+        b.ticks(20);
+        assert!(b.app.pending.is_none());
+    }
+
+    #[test]
+    fn silent_host_does_not_hold_up_another() {
+        let says = saying("no route to web-2");
+        let mut b = lost(
+            REFUSED,
+            &format!("case \"$*\" in *web-2*) {says};; esac\n{SILENT}"),
+        );
+        let ids: Vec<u64> = b.app.queue.items().iter().map(|i| i.id).collect();
+        b.app.queue.clear_finished();
+        for name in ["three", "four"] {
+            b.add("web-1", name);
+        }
+        b.app.queue.cancel_all();
+        assert!(ids.iter().all(|id| b.app.queue.item(*id).is_none()));
+        b.wait("the first attempt is over", |a| a.connected.is_empty());
+        b.draw();
+        // One is retried, the other retried and cancelled again.
+        b.type_keys("rjrd");
+        b.ticks(5);
+        b.add("web-2", "five");
+        b.wait("the other host gets its turn", |a| {
+            let last = a.queue.items().pop().unwrap();
+            last.host == "web-2" && matches!(last.state, State::Failed { .. })
+        });
     }
 }

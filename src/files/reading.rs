@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 pub const TIME_TO_READ: Duration = Duration::from_millis(500);
 /// And how long there must have been no other such key. More than keyboards wait before
 /// a key that is held down repeats, which is often more than half a second.
-const HELD: Duration = Duration::from_secs(1);
+pub const HELD: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct Reading {

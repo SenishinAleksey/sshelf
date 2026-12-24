@@ -7,6 +7,7 @@ pub mod manager;
 pub mod pane;
 pub mod path;
 pub mod queue;
+pub mod queue_login;
 pub mod queue_view;
 pub mod queue_window;
 pub mod reading;

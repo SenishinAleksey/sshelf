@@ -1,15 +1,13 @@
 //! The window of the queue: what is selected, which question is open and what the keys
 //! do. The queue itself belongs to `App` and goes on without the window.
 
-use super::manager::{CRASHED, FilesMsg, LogIn, Manager, Reporter, has_modifier};
+use super::manager::{Manager, has_modifier};
 use super::path::{display_name, numbered, valid_local_name, valid_name};
 use super::queue::{Answer, Direction, Item, Page, Question, Queue, State};
 use super::reading::Reading;
 use crate::input::TextArea;
-use crate::sftp::session::ConnectError;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use std::collections::HashSet;
-use std::sync::mpsc::Sender;
 
 pub struct QueueView {
     /// The row of the selected item.
@@ -25,8 +23,8 @@ pub struct QueueView {
     pub height: usize,
     /// Of the open question, for the answers that overwrite or are for all.
     pub reading: Reading,
-    /// The hosts that `r` was pressed for here and that may take the terminal.
-    pub logins: HashSet<String>,
+    /// The logins that `r` was pressed for here and that may take the terminal.
+    pub logins: HashSet<u64>,
 }
 
 /// The open question.
@@ -48,7 +46,7 @@ pub struct NewName {
 pub enum QueueAction {
     Stay,
     Close,
-    /// Perhaps after a login.
+    /// After a login.
     Retry(Box<Item>),
 }
 
@@ -196,7 +194,10 @@ impl QueueView {
             KeyCode::Char('D') => self.confirm_cancel = queue.unfinished(None) > 0,
             KeyCode::Char('r') => {
                 if let Some(item) = self.selected(queue)
-                    && matches!(item.state, State::Failed { .. } | State::Cancelled)
+                    && matches!(
+                        item.state,
+                        State::Failed { .. } | State::Cancelled | State::LoggingIn(_)
+                    )
                 {
                     return QueueAction::Retry(Box::new(item));
                 }
@@ -259,19 +260,6 @@ impl QueueView {
         queue.answer(ask.item.id, answer, for_all);
         None
     }
-}
-
-/// Runs `log_in` in the background. Ends with `FilesMsg::QueueLogin`.
-pub fn log_in(host: String, log_in: LogIn, out: Sender<FilesMsg>) {
-    let msg = move |result| FilesMsg::QueueLogin {
-        host: host.clone(),
-        result,
-    };
-    let reporter = Reporter {
-        out,
-        crashed: Some(msg(Err(ConnectError::Failed(CRASHED.into())))),
-    };
-    std::thread::spawn(move || reporter.send(msg(log_in())));
 }
 
 #[cfg(all(test, unix))]

@@ -334,6 +334,8 @@ keys! {
     hf_esc,
     fm_connecting,
     fm_login_failed,
+    fm_no_answer,
+    fm_crashed,
     fm_login_again,
     fm_retry,
     fm_loading,
@@ -371,6 +373,7 @@ keys! {
     q_title,
     q_empty,
     q_waiting,
+    q_logging_in,
     q_copying,
     q_asking,
     q_done,
@@ -382,6 +385,8 @@ keys! {
     q_skip_broken,
     q_skip_special,
     q_skip_name,
+    q_on_host,
+    q_on_this_computer,
     q_leftover,
     q_exists,
     q_new,
@@ -415,7 +420,6 @@ keys! {
     confirm_quit_copies,
     confirm_quit_both,
     top_asking,
-    st_logging_in,
     st_login_needed,
     st_not_copied,
     st_stopping,
@@ -865,6 +869,40 @@ mod tests {
             for n in NOUNS {
                 assert!(loc.nouns.contains_key(*n), "{code}: noun {n} missing");
             }
+        }
+    }
+
+    /// The texts about a target are put together from two.
+    #[test]
+    fn sentences_about_a_target() {
+        let en = Locale::english();
+        for (code, text) in embedded::EMBEDDED {
+            let (loc, _) = Locale::parse(code, text, Some(&en)).unwrap();
+            let s = &loc.strings;
+            // The path has a line of its own in the window of the queue.
+            for text in [s.q_leftover, s.st_not_stopped] {
+                assert!(text.ends_with("{}"), "{code}: {text}");
+            }
+            let place = fill(s.q_on_host, &[&"web-1"]);
+            let texts = [
+                fill(s.q_exists, &[&"a.txt", &place]),
+                fill(s.q_in_place, &[&"a.txt", &s.q_on_this_computer]),
+                fill(s.q_leftover, &[&place, &"/x.part"]),
+            ];
+            let expected = match *code {
+                "ja" => [
+                    "a.txt は web-1 にすでに存在します",
+                    "a.txt（このコンピューター）は置き換えできず、上書きのみ可能です",
+                    "一時ファイルが web-1 に残っている可能性があります: /x.part",
+                ],
+                "de" => [
+                    "a.txt existiert bereits auf web-1",
+                    "a.txt auf diesem Computer kann nicht ersetzt, nur überschrieben werden",
+                    "Eine temporäre Datei könnte auf web-1 übrig sein: /x.part",
+                ],
+                _ => continue,
+            };
+            assert_eq!(texts, expected, "{code}");
         }
     }
 

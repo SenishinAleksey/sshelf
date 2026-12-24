@@ -11,6 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,9 @@ const MAX_SOCKET_PATH: usize = 90;
 const MAX_STDERR: usize = 8 * 1024;
 /// How long to wait for a master, a local process, to answer.
 const CONTROL_LIMIT: Duration = Duration::from_secs(5);
+/// How long a login in the background may take. A host that never answers must not
+/// hold up the copying to others for longer.
+const LOGIN_LIMIT: Duration = Duration::from_secs(60);
 /// How long a failed ssh gets to exit and to explain itself.
 const GRACE: Duration = Duration::from_millis(500);
 /// How long `close_all` waits for the connections to end.
@@ -88,6 +92,9 @@ struct Inner {
     config: Option<PathBuf>,
     /// Channels share a connection.
     shared: bool,
+    /// How long ssh may take to log in when it cannot ask anything, and a server to
+    /// answer on a channel.
+    limit: Duration,
     /// The folder of the sockets, created when first needed.
     sockets: OnceLock<Option<tempfile::TempDir>>,
     hosts: Mutex<HashMap<String, Arc<Host>>>,
@@ -136,14 +143,21 @@ impl Host {
 
 impl Sessions {
     pub fn new(ssh_bin: String, config: Option<PathBuf>) -> Sessions {
-        Sessions::with(ssh_bin, config, cfg!(unix))
+        Sessions::with(ssh_bin, config, cfg!(unix), LOGIN_LIMIT)
     }
 
-    fn with(ssh_bin: String, config: Option<PathBuf>, shared: bool) -> Sessions {
+    /// With another limit than `LOGIN_LIMIT`.
+    #[cfg(test)]
+    pub fn with_limit(ssh_bin: String, limit: Duration) -> Sessions {
+        Sessions::with(ssh_bin, None, cfg!(unix), limit)
+    }
+
+    fn with(ssh_bin: String, config: Option<PathBuf>, shared: bool, limit: Duration) -> Sessions {
         Sessions(Arc::new(Inner {
             ssh_bin,
             config,
             shared,
+            limit,
             sockets: OnceLock::new(),
             hosts: Mutex::default(),
             closed: AtomicBool::new(false),
@@ -251,7 +265,12 @@ impl Sessions {
             proc
         };
         let (r, w) = proc.streams();
-        let e = match Client::new(Box::new(r), Box::new(w)) {
+        let watch = Watch::over(&proc, self.0.limit);
+        let client = Client::new(Box::new(r), Box::new(w));
+        if watch.has_killed() {
+            return Err(self.0.no_answer());
+        }
+        let e = match client {
             Ok(client) => {
                 let proc = Arc::downgrade(&proc);
                 let kill = KillHandle::new(move || kill(&proc));
@@ -439,11 +458,24 @@ impl Inner {
         }))
     }
 
+    fn no_answer(&self) -> ConnectError {
+        ConnectError::Failed(tr!(fm_no_answer, self.limit.as_secs()))
+    }
+
     /// Checks the connection and logs in if there is none.
     fn log_in(&self, host: &Host, epoch: u64) -> Result<(), ConnectError> {
+        let deadline = Instant::now() + self.limit;
+        // All of them together have to be done by then.
+        let run = |args: &[String]| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.run(host, epoch, args, Some(left))? {
+                Err(_) if Instant::now() >= deadline => Err(self.no_answer()),
+                result => Ok(result),
+            }
+        };
         if !self.shared {
             let probe = self.channel_args(&host.name, None);
-            let result = self.run(host, epoch, &probe, None)?;
+            let result = run(&probe)?;
             return result.map_err(|stderr| self.reason(&stderr));
         }
         let Some(socket) = self.socket(host) else {
@@ -461,13 +493,13 @@ impl Inner {
             host.clear_socket(epoch, &path);
         }
         let login = self.login_args(&host.name, socket, true);
-        let mut result = self.run(host, epoch, &login, None)?;
+        let mut result = run(&login)?;
         // With ControlPersist ssh discards what the ssh of a ProxyJump says, and
         // that may be the reason. A channel of its own lets it through.
         if matches!(&result, Err(stderr) if stderr.contains(PROXIED)) {
             let probe = self.channel_args(&host.name, Some("none"));
-            result = match self.run(host, epoch, &probe, None)? {
-                Ok(()) => self.run(host, epoch, &login, None)?,
+            result = match run(&probe)? {
+                Ok(()) => run(&login)?,
                 refused => refused,
             };
         }
@@ -565,6 +597,31 @@ fn background(ssh_bin: &str, args: &[String]) -> Command {
 struct Proc {
     child: Mutex<Child>,
     stderr: Arc<Stderr>,
+}
+
+/// Kills an ssh if this is not dropped in time.
+struct Watch {
+    late: Arc<AtomicBool>,
+    _done: Sender<()>,
+}
+
+impl Watch {
+    fn over(proc: &Arc<Proc>, limit: Duration) -> Watch {
+        let (done, dropped) = channel();
+        let late = Arc::new(AtomicBool::new(false));
+        let (proc, flag) = (Arc::downgrade(proc), late.clone());
+        std::thread::spawn(move || {
+            if dropped.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                flag.store(true, Ordering::SeqCst);
+                kill(&proc);
+            }
+        });
+        Watch { late, _done: done }
+    }
+
+    fn has_killed(&self) -> bool {
+        self.late.load(Ordering::SeqCst)
+    }
 }
 
 /// Kills an ssh that may be gone already.
@@ -998,6 +1055,36 @@ mod tests {
         }
     }
 
+    /// One host must not hold up the queue for ever.
+    #[test]
+    fn silent_ssh_is_given_up() {
+        let (dir, s) = fake_ssh("echo $$ > $DIR/pid; exec sleep 60");
+        let limit = Duration::from_millis(300);
+        for shared in [true, false] {
+            let bin = s.0.0.ssh_bin.clone();
+            let s = Closing(Sessions::with(bin, None, shared, limit));
+            for open in [false, true] {
+                let sessions = s.0.clone();
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = match open {
+                        true => sessions.open("h").map(drop),
+                        false => sessions.ensure("h"),
+                    };
+                    let _ = tx.send(result);
+                });
+                let result = rx.recv_timeout(Duration::from_secs(5));
+                let why = match result.expect("it is still waiting") {
+                    Err(ConnectError::Failed(why)) => why,
+                    other => panic!("{other:?}"),
+                };
+                assert!(why.contains("did not answer"), "{why}");
+                let pid = pid_in(dir.path());
+                eventually("ssh is gone", || !exists(pid));
+            }
+        }
+    }
+
     #[test]
     fn wait_ends_when_the_status_is_lost() {
         let proc = Proc::spawn(&mut background("true", &[])).unwrap();
@@ -1049,7 +1136,12 @@ mod tests {
         let refuse = "echo \"$@\" >> $DIR/args; \
                       echo 'u@h: Permission denied (password).' >&2; exit 255";
         let (dir, s) = fake_ssh(refuse);
-        let direct = Closing(Sessions::with(s.0.0.ssh_bin.clone(), None, false));
+        let direct = Closing(Sessions::with(
+            s.0.0.ssh_bin.clone(),
+            None,
+            false,
+            LOGIN_LIMIT,
+        ));
         let refused = failed("u@h: Permission denied (password).");
         assert_eq!(failure(direct.0.ensure("h")), refused);
         assert_eq!(failure(direct.0.open("h")), refused);
@@ -1311,7 +1403,12 @@ mod tests {
         }
 
         // Without a shared connection.
-        let direct = Closing(Sessions::with("ssh".into(), s.0.config.clone(), false));
+        let direct = Closing(Sessions::with(
+            "ssh".into(),
+            s.0.config.clone(),
+            false,
+            LOGIN_LIMIT,
+        ));
         direct.0.ensure("web").unwrap();
         list(&mut direct.0.open("web").unwrap().client);
 

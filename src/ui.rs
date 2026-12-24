@@ -2,7 +2,7 @@
 //! the list area and scroll offset are recorded for mouse hit-testing.
 
 use crate::app::{App, Level, Mode, Row, Transfer};
-use crate::files::queue_view::{draw_queue, is_idle, percent};
+use crate::files::queue_view::{draw_queue, is_idle, percent_text};
 use crate::files::view::{draw_manager, wrap};
 use crate::form::{HostForm, Kind};
 use crate::i18n::{Noun, count};
@@ -206,7 +206,7 @@ fn draw_top(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
     let mut right = Vec::new();
     if let Some(p) = app.queue.progress() {
         if !is_idle(&p) {
-            let mut text = format!("↑↓ {}%", percent(&p));
+            let mut text = format!("↑↓ {}", percent_text(&p));
             if p.waiting > 0 {
                 text += &format!(" · {}", p.waiting);
             }

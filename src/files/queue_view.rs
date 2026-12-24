@@ -37,8 +37,13 @@ pub fn is_idle(p: &Progress) -> bool {
     p.asking > 0 && p.waiting == 0 && p.size == 0 && !p.incomplete
 }
 
-pub fn percent(p: &Progress) -> u64 {
+fn percent(p: &Progress) -> u64 {
     (u128::from(p.done) * 100 / u128::from(p.size.max(1))) as u64
+}
+
+/// "58%", or "~58%" while there are files whose sizes are not known.
+pub fn percent_text(p: &Progress) -> String {
+    format!("{}{}%", if p.incomplete { "~" } else { "" }, percent(p))
 }
 
 pub fn arrow(dir: Direction) -> &'static str {
@@ -62,8 +67,7 @@ pub fn progress_line(p: &Progress, width: usize, t: &Theme) -> Line<'static> {
         let text = clip(&asking.unwrap_or_default(), width.saturating_sub(1));
         return Line::styled(format!(" {text}"), warn);
     }
-    let percent = percent(p);
-    let full = (percent as usize * BAR / 100).min(BAR);
+    let full = (percent(p) as usize * BAR / 100).min(BAR);
     let eta = match p.eta {
         Some(eta) => Some(format!("~{}", fmt_dur(eta.as_secs()))),
         // The size is not known yet, and so neither is the time.
@@ -80,7 +84,7 @@ pub fn progress_line(p: &Progress, width: usize, t: &Theme) -> Line<'static> {
         (p.rate > 0).then(|| (3, format!("  {}", rate(p.rate)), Style::new())),
         (p.waiting > 0).then(|| (5, format!("   {}", tr!(fm_queued, p.waiting)), t.dim())),
         asking.map(|text| (6, format!("   {text}"), warn)),
-        Some((2, format!(" {percent}%"), Style::new())),
+        Some((2, format!(" {}", percent_text(p)), Style::new())),
     ];
     let name = util::width(&p.name).min(NAME);
     let taken = |parts: &[Option<(u8, String, Style)>]| {
@@ -163,7 +167,10 @@ pub fn draw_queue(f: &mut Frame, v: &mut QueueView, queue: &Queue, t: &Theme) {
             width: width as u16,
             ..below
         };
-        f.render_widget(Paragraph::new(details_of(item, width, t)), inside);
+        f.render_widget(
+            Paragraph::new(details_of(item, width, below.height.into(), t)),
+            inside,
+        );
     }
 
     let mut whole = false;
@@ -208,6 +215,7 @@ fn key_lines(keys: &[(&str, &str, bool)], width: usize, t: &Theme) -> Vec<Line<'
 fn state_text(item: &Item) -> String {
     match &item.state {
         State::Waiting => tr!(q_waiting).into(),
+        State::LoggingIn(_) => tr!(q_logging_in).into(),
         State::Copying if item.size > 0 => {
             let percent = u128::from(item.done) * 100 / u128::from(item.size);
             format!("{} {}%", tr!(q_copying), percent.min(100))
@@ -224,7 +232,7 @@ fn state_text(item: &Item) -> String {
 
 fn state_style(state: &State, t: &Theme) -> Style {
     match state {
-        State::Copying => t.accent(),
+        State::Copying | State::LoggingIn(_) => t.accent(),
         State::Asking(_) | State::Done(Some(_)) => Style::new().fg(t.warn),
         State::Done(None) => Style::new().fg(t.ok),
         State::Failed { .. } => Style::new().fg(t.err),
@@ -235,6 +243,7 @@ fn state_style(state: &State, t: &Theme) -> Style {
 fn draw_items(f: &mut Frame, page: &Page, area: Rect, t: &Theme) {
     let states = [
         tr!(q_waiting),
+        tr!(q_logging_in),
         tr!(q_asking),
         tr!(q_done),
         tr!(q_skipped),
@@ -279,15 +288,16 @@ fn draw_items(f: &mut Frame, page: &Page, area: Rect, t: &Theme) {
     }
 }
 
-/// Where the target is: "on web-1".
+/// Where the target is, as the texts about it need that: "on web-1".
 pub fn target_place(host: &str, dir: Direction) -> String {
     match dir {
-        Direction::Upload => tr!(fm_on_host, display_name(host.as_bytes())),
-        Direction::Download => tr!(fm_on_this_computer).into(),
+        Direction::Upload => tr!(q_on_host, display_name(host.as_bytes())),
+        Direction::Download => tr!(q_on_this_computer).into(),
     }
 }
 
-fn details_of(item: &Item, width: usize, t: &Theme) -> Vec<Line<'static>> {
+fn details_of(item: &Item, width: usize, height: usize, t: &Theme) -> Vec<Line<'static>> {
+    let width = width.max(1);
     let host = display_name(item.host.as_bytes());
     let here = tr!(tr_local).to_string();
     let (from, to) = match item.dir {
@@ -310,17 +320,27 @@ fn details_of(item: &Item, width: usize, t: &Theme) -> Vec<Line<'static>> {
         State::Skipped(why) => (skip_reason(*why).into(), t.dim()),
         _ => (String::new(), t.dim()),
     };
-    // First what the user may have to remove, then why.
-    for temp in item.leftovers() {
-        let place = target_place(&item.host, item.dir);
-        let text = tr!(q_leftover, place, temp.display());
-        lines.extend(wrapped(&text, width.max(1), warn));
+    // What the user may have to remove, with a line for each path.
+    let mut left: Vec<Line> = Vec::new();
+    if item.leftovers().next().is_some() {
+        let text = tr!(q_leftover, target_place(&item.host, item.dir), "");
+        left.extend(wrapped(text.trim_end(), width, warn));
+        let paths = item.leftovers().map(|p| tail(&p.display(), width));
+        left.extend(paths.map(|p| Line::styled(p, warn)));
     }
     if !reason.is_empty() {
-        // A server may say very much.
-        let reason = clip(&reason, width.max(1) * usize::from(DETAILS));
-        lines.extend(wrapped(&reason, width.max(1), style));
+        // A server may say very much, but not at the expense of the rest.
+        let room = height.saturating_sub(lines.len() + left.len()).max(1);
+        let mut reason: Vec<_> = wrapped(&reason, width, style).collect();
+        if reason.len() > room {
+            reason.truncate(room);
+            if let Some(last) = reason.last_mut() {
+                *last = Line::styled(clip(&format!("{last}…"), width), style);
+            }
+        }
+        lines.extend(reason);
     }
+    lines.extend(left);
     lines
 }
 
@@ -532,6 +552,12 @@ mod tests {
         p.incomplete = true;
         p.eta = None;
         assert!(line(&p, 120).contains("counting…"));
+        // On a narrow screen only this tells that the number is not final.
+        let text = line(&p, 60);
+        assert!(
+            text.contains(" ~58%") && !text.contains("counting"),
+            "{text}"
+        );
         // Nothing is being copied.
         (p.incomplete, p.waiting, p.size, p.done) = (false, 0, 0, 0);
         assert_eq!(line(&p, 100), " waiting for an answer: 3 — Q");
@@ -634,6 +660,35 @@ mod tests {
             }
         }
         assert_eq!(seen, [true, true]);
+    }
+
+    /// Long paths do not push out why it failed, nor does a long reason the paths.
+    #[test]
+    fn details_have_the_reason_and_the_leftovers() {
+        let mut b = Bench::new();
+        b.put("from/a", "text");
+        b.copy(&["a"]);
+        let mut item = b.queue.items().remove(0);
+        let long = |name: &str| FsPath(format!("/{}/{name}", "folder/".repeat(60)).into_bytes());
+        for reason in ["disk full".to_string(), "disk full ".repeat(200)] {
+            item.leftover = Some(long("one.part"));
+            item.state = State::Failed {
+                message: reason,
+                leftover: Some(long("two.part")),
+                no_connection: false,
+            };
+            for width in [60, 100] {
+                let lines = details_of(&item, width, DETAILS.into(), &theme());
+                assert!(lines.len() <= DETAILS.into(), "{lines:?}");
+                assert!(lines.iter().all(|l| l.width() <= width));
+                let texts: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+                assert!(texts[2].starts_with("disk full"), "{texts:?}");
+                let n = texts.len();
+                assert!(texts[n - 3].contains("temporary file"), "{texts:?}");
+                assert!(texts[n - 2].ends_with("/two.part"), "{texts:?}");
+                assert!(texts[n - 1].ends_with("/one.part"), "{texts:?}");
+            }
+        }
     }
 
     #[test]
