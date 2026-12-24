@@ -212,6 +212,10 @@ fn draw_top(f: &mut Frame, app: &App, area: Rect, t: &Theme) {
             }
             right.push(Span::styled(text + "  ", t.accent()));
         }
+        if p.logging_in > 0 {
+            let text = format!("{}  ", tr!(fm_logging_in, p.logging_in));
+            right.push(Span::styled(text, t.accent()));
+        }
         if p.asking > 0 {
             let text = format!("{}  ", tr!(top_asking, p.asking));
             right.push(Span::styled(text, Style::new().fg(t.warn)));

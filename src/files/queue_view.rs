@@ -32,9 +32,9 @@ const NAME: usize = 16;
 
 // ---------------------------------------------------------------- progress
 
-/// Whether everything that is left waits for an answer.
+/// Whether everything that is left waits for an answer or a login.
 pub fn is_idle(p: &Progress) -> bool {
-    p.asking > 0 && p.waiting == 0 && p.size == 0 && !p.incomplete
+    p.asking + p.logging_in > 0 && p.waiting == 0 && p.size == 0 && !p.incomplete
 }
 
 fn percent(p: &Progress) -> u64 {
@@ -59,13 +59,30 @@ fn rate(bytes: u64) -> String {
     format!("{value} {}", unit.unwrap_or_default())
 }
 
-/// What is copied, how far it is, and how many wait for an answer, in one line.
+/// What is copied, how far it is, and how many wait for a login or an answer, in one
+/// line.
 pub fn progress_line(p: &Progress, width: usize, t: &Theme) -> Line<'static> {
     let asking = (p.asking > 0).then(|| tr!(fm_asking, p.asking));
+    let logging_in = (p.logging_in > 0).then(|| tr!(fm_logging_in, p.logging_in));
     let warn = Style::new().fg(t.warn);
     if is_idle(p) {
-        let text = clip(&asking.unwrap_or_default(), width.saturating_sub(1));
-        return Line::styled(format!(" {text}"), warn);
+        let room = width.saturating_sub(1);
+        let (first, style) = match (logging_in, asking) {
+            (Some(logins), Some(asking)) => {
+                let logins = format!("{logins}   ");
+                // On a narrow screen only what the user has to do.
+                if util::width(&logins) + util::width(&asking) <= room {
+                    return Line::from(vec![
+                        Span::styled(format!(" {logins}"), t.dim()),
+                        Span::styled(asking, warn),
+                    ]);
+                }
+                (asking, warn)
+            }
+            (Some(logins), None) => (logins, t.accent()),
+            (None, asking) => (asking.unwrap_or_default(), warn),
+        };
+        return Line::styled(format!(" {}", clip(&first, room)), style);
     }
     let full = (percent(p) as usize * BAR / 100).min(BAR);
     let eta = match p.eta {
@@ -83,7 +100,8 @@ pub fn progress_line(p: &Progress, width: usize, t: &Theme) -> Line<'static> {
         )),
         (p.rate > 0).then(|| (3, format!("  {}", rate(p.rate)), Style::new())),
         (p.waiting > 0).then(|| (5, format!("   {}", tr!(fm_queued, p.waiting)), t.dim())),
-        asking.map(|text| (6, format!("   {text}"), warn)),
+        logging_in.map(|text| (6, format!("   {text}"), t.dim())),
+        asking.map(|text| (7, format!("   {text}"), warn)),
         Some((2, format!(" {}", percent_text(p)), Style::new())),
     ];
     let name = util::width(&p.name).min(NAME);
@@ -517,6 +535,7 @@ mod tests {
             rate: 24 * 1024 * 1024,
             eta: Some(Duration::from_secs(20)),
             waiting: 2,
+            logging_in: 0,
             asking: 0,
             incomplete: false,
         }
@@ -561,6 +580,32 @@ mod tests {
         // Nothing is being copied.
         (p.incomplete, p.waiting, p.size, p.done) = (false, 0, 0, 0);
         assert_eq!(line(&p, 100), " waiting for an answer: 3 — Q");
+    }
+
+    #[test]
+    fn login_in_the_line() {
+        let mut p = progress();
+        p.logging_in = 4;
+        p.asking = 3;
+        let text = line(&p, 120);
+        assert!(
+            text.ends_with("queued: 2   logging in: 4   waiting for an answer: 3 — Q"),
+            "{text}"
+        );
+        for width in 0..120 {
+            line(&p, width.max(4));
+        }
+        // Nothing is being copied.
+        (p.waiting, p.size, p.done) = (0, 0, 0);
+        assert!(is_idle(&p));
+        assert_eq!(
+            line(&p, 100),
+            " logging in: 4   waiting for an answer: 3 — Q"
+        );
+        assert_eq!(line(&p, 40), " waiting for an answer: 3 — Q");
+        p.asking = 0;
+        assert!(is_idle(&p));
+        assert_eq!(line(&p, 100), " logging in: 4");
     }
 
     /// The question about writing over `to/a`.

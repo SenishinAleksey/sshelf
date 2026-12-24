@@ -2579,10 +2579,14 @@ mod tests {
     fn waiting_for_a_login_is_shown() {
         let mut b = lost(NO_ROUTE, SILENT);
         b.type_keys("r");
-        assert_eq!(b.draw().matches("logging in").count(), 2);
+        // Both of them, and the line below the list.
+        let screen = b.draw();
+        assert_eq!(screen.matches("logging in").count(), 3);
+        assert!(screen.contains("logging in: 2"));
         b.type_keys("d");
         let screen = b.draw();
-        assert_eq!(screen.matches("logging in").count(), 1);
+        assert_eq!(screen.matches("logging in").count(), 2);
+        assert!(screen.contains("logging in: 1"));
         assert!(screen.contains("cancelled"));
         // It is not finished: quitting asks.
         b.press(KeyCode::Esc);
@@ -2736,6 +2740,11 @@ mod tests {
         b.ticks(40);
         assert!(runs(b.starts()[0]) && b.starts().len() == 1);
         assert_eq!(b.app.queue.unfinished(Some("web-1")), 2);
+        // It is still visible, and nothing claims to be copied.
+        let screen = b.draw();
+        assert!(screen.contains("logging in: 2") && !screen.contains("↑↓"));
+        b.type_keys("x");
+        assert!(b.draw().contains("logging in: 2"));
     }
 
     /// The manager keeps the login going, so it does end, but too late for the queue.

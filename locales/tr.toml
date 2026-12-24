@@ -242,6 +242,7 @@ fm_copy_not_a_file = "Kopyalanmadı, bozuk bağlantı veya dosya değil: {}"
 fm_copy_all_hidden = "Kopyalanacak bir şey yok: işaretlenenler şu anda görünmüyor ({})"
 fm_copy_hidden = "İşaretli ama görünmeyen, kopyalanmayan: {}"
 fm_queued = "sırada: {}"
+fm_logging_in = "giriş yapılıyor: {}"
 fm_asking = "yanıt bekleyen: {} — Q"
 fm_rates = "B/sn KB/sn MB/sn GB/sn TB/sn PB/sn EB/sn"
 

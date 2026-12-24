@@ -155,6 +155,8 @@ pub struct Progress {
     pub rate: u64,
     pub eta: Option<Duration>,
     pub waiting: usize,
+    /// They wait for a login to their host.
+    pub logging_in: usize,
     pub asking: usize,
     /// There are files whose sizes are not in `size` yet.
     pub incomplete: bool,
@@ -948,9 +950,17 @@ impl Items {
     fn progress(&self, now: Instant) -> Option<Progress> {
         let first = |index: &BTreeMap<Key, u64>| index.first_key_value().map(|(_, id)| *id);
         let current = self.current.as_ref().map(|c| c.id);
+        let logs_in = |id: &&u64| {
+            let slot = self.slots.get(id);
+            slot.is_some_and(|s| matches!(s.item.state, State::LoggingIn(_)))
+        };
         let id = current
             .or_else(|| self.waiting.iter().find_map(first))
-            .or_else(|| first(&self.asking))?;
+            .or_else(|| first(&self.asking))
+            .or_else(|| match self.logging_in.is_empty() {
+                true => None,
+                false => self.order.iter().find(logs_in).copied(),
+            })?;
         let slot = self.slots.get(&id)?;
         let running = current.and_then(|id| self.slots.get(&id));
         let done = self.copied_bytes + running.map_or(0, |s| s.item.done);
@@ -971,6 +981,7 @@ impl Items {
             rate,
             eta,
             waiting: self.waiting.iter().map(BTreeMap::len).sum(),
+            logging_in: self.logging_in.values().sum(),
             asking: self.asking.len(),
             incomplete,
         })
@@ -2170,10 +2181,12 @@ mod tests {
         // Not about the connection: alone.
         assert!(q.retry_after(ids[0], 1));
         assert_eq!(waits(1), ids[..1]);
+        let p = q.progress().expect("the login is visible");
+        assert_eq!((p.logging_in, p.waiting, p.asking), (1, 0, 0));
         assert!(q.needs_login(1) && !q.needs_login(2));
         assert!(!q.retry_after(ids[0], 2), "it waits already");
         q.cancel(ids[0]);
-        assert!(!q.needs_login(1));
+        assert!(!q.needs_login(1) && q.progress().is_none());
         q.login_ended(1, Ok(()));
         assert_eq!(item(&q, "missing").state, State::Cancelled);
 
@@ -2189,6 +2202,7 @@ mod tests {
         assert!(lost.len() >= 2 && lost.contains(&ids[1]));
         assert!(q.retry_after(ids[1], 2));
         assert_eq!(waits(2), lost);
+        assert_eq!(q.progress().unwrap().logging_in, lost.len());
         assert_eq!(q.unfinished(Some("h")), lost.len());
         q.login_ended(2, Err("no route".into()));
         assert_eq!(failure(&item(&q, "1")), "no route");

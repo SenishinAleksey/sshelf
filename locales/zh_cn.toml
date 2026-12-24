@@ -242,6 +242,7 @@ fm_copy_not_a_file = "未复制，链接失效或不是文件：{}"
 fm_copy_all_hidden = "没有可复制的内容：已标记的项目当前未显示（{}）"
 fm_copy_hidden = "已标记但未显示，未复制：{}"
 fm_queued = "排队：{}"
+fm_logging_in = "登录中：{}"
 fm_asking = "等待回答：{} — Q"
 fm_rates = "B/s KB/s MB/s GB/s TB/s PB/s EB/s"
 

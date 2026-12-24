@@ -368,6 +368,7 @@ keys! {
     fm_copy_all_hidden,
     fm_copy_hidden,
     fm_queued,
+    fm_logging_in,
     fm_asking,
     fm_rates,
     q_title,

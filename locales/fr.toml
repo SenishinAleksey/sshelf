@@ -242,6 +242,7 @@ fm_copy_not_a_file = "Non copié, lien cassé ou pas un fichier : {}"
 fm_copy_all_hidden = "Rien à copier : les éléments marqués ne sont pas affichés ({})"
 fm_copy_hidden = "Marqués mais non affichés, non copiés : {}"
 fm_queued = "en attente : {}"
+fm_logging_in = "connexion en cours : {}"
 fm_asking = "attendent une réponse : {} — Q"
 fm_rates = "o/s Ko/s Mo/s Go/s To/s Po/s Eo/s"
 

@@ -242,6 +242,7 @@ fm_copy_not_a_file = "コピーしていません（リンク切れ、または�
 fm_copy_all_hidden = "コピーするものがありません: マークした項目は今は表示されていません ({})"
 fm_copy_hidden = "マーク済みで非表示のため未コピー: {}"
 fm_queued = "待機中: {}"
+fm_logging_in = "ログイン中: {}"
 fm_asking = "回答待ち: {} — Q"
 fm_rates = "B/s KB/s MB/s GB/s TB/s PB/s EB/s"
 

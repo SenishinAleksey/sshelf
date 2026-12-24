@@ -242,6 +242,7 @@ fm_copy_not_a_file = "Nie skopiowano, zepsuty link lub nie plik: {}"
 fm_copy_all_hidden = "Nie ma czego kopiować: zaznaczone nie są teraz widoczne ({})"
 fm_copy_hidden = "Zaznaczone, ale niewidoczne, nieskopiowane: {}"
 fm_queued = "w kolejce: {}"
+fm_logging_in = "logowanie: {}"
 fm_asking = "czekają na odpowiedź: {} — Q"
 fm_rates = "B/s KB/s MB/s GB/s TB/s PB/s EB/s"
 
