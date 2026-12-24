@@ -262,3 +262,7 @@ cargo build --release && vhs demo/demo.tape
 
 To [lazyssh](https://github.com/adembc/lazyssh) for the idea, and to the people in
 its issue tracker, whose requests shaped the first features.
+
+## License
+
+[MIT](LICENSE)
