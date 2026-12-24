@@ -282,6 +282,7 @@ cp_special_bits = "os bits especiais de permissão (setuid, setgid, sticky) fora
 cp_not_a_file = "a origem não é um arquivo comum"
 cp_not_a_folder = "a origem não é uma pasta"
 cp_source_changed = "a origem mudou durante a cópia"
+cp_temp_changed = "o arquivo temporário foi alterado por outro programa"
 cp_target_broken = "o destino é um link quebrado"
 cp_target_link = "não é possível saber aonde o link de destino leva"
 cp_target_not_a_file = "o destino não é um arquivo comum"

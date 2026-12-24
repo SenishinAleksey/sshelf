@@ -282,6 +282,7 @@ cp_special_bits = "se quitaron los bits especiales de permisos (setuid, setgid, 
 cp_not_a_file = "el origen no es un archivo normal"
 cp_not_a_folder = "el origen no es una carpeta"
 cp_source_changed = "el origen cambió durante la copia"
+cp_temp_changed = "otro programa modificó el archivo temporal"
 cp_target_broken = "el destino es un enlace roto"
 cp_target_link = "no se puede saber adónde lleva el enlace de destino"
 cp_target_not_a_file = "el destino no es un archivo normal"

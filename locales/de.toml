@@ -282,6 +282,7 @@ cp_special_bits = "besondere Rechte-Bits (setuid, setgid, sticky) wurden entfern
 cp_not_a_file = "die Quelle ist keine normale Datei"
 cp_not_a_folder = "die Quelle ist kein Ordner"
 cp_source_changed = "die Quelle hat sich während des Kopierens geändert"
+cp_temp_changed = "die temporäre Datei wurde von einem anderen Programm geändert"
 cp_target_broken = "das Ziel ist ein defekter Link"
 cp_target_link = "es ist unklar, wohin der Link am Ziel führt"
 cp_target_not_a_file = "das Ziel ist keine normale Datei"

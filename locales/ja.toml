@@ -282,6 +282,7 @@ cp_special_bits = "特殊な権限ビット（setuid、setgid、sticky）は外�
 cp_not_a_file = "コピー元は通常のファイルではありません"
 cp_not_a_folder = "コピー元はフォルダーではありません"
 cp_source_changed = "コピー中にコピー元が変更されました"
+cp_temp_changed = "一時ファイルがほかのプログラムによって変更されました"
 cp_target_broken = "コピー先はリンク切れです"
 cp_target_link = "コピー先のリンクがどこを指しているか分かりません"
 cp_target_not_a_file = "コピー先は通常のファイルではありません"

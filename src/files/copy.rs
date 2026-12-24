@@ -291,7 +291,22 @@ fn transfer(
     Ok(copied)
 }
 
-/// Sets what can be set and describes the rest. The only error is `Disconnected`.
+/// Whether the temporary file is still the one with the `size` bytes just written.
+fn check_temporary(dst: &mut dyn Fs, temp: &FsPath, size: u64) -> Result<(), FsError> {
+    let meta = dst.lstat(temp)?;
+    match meta.kind == Kind::File && meta.size == size {
+        true => Ok(()),
+        false => Err(other(tr!(cp_temp_changed))),
+    }
+}
+
+fn joined(warnings: impl IntoIterator<Item = String>) -> Option<String> {
+    let warnings: Vec<String> = warnings.into_iter().collect();
+    (!warnings.is_empty()).then(|| warnings.join("; "))
+}
+
+/// Sets what can be set and describes the rest. The only errors are that the file or
+/// the connection is gone.
 fn apply_attrs(
     fs: &mut dyn Fs,
     p: &FsPath,
@@ -300,7 +315,7 @@ fn apply_attrs(
 ) -> Result<Option<String>, FsError> {
     match fs.set_attrs(p, mode, mtime) {
         Ok(()) => return Ok(None),
-        Err(e @ FsError::Disconnected(_)) => return Err(e),
+        Err(e @ (FsError::Disconnected(_) | FsError::NotFound)) => return Err(e),
         // One may have kept the other from being set.
         Err(_) => {}
     }
@@ -312,14 +327,14 @@ fn apply_attrs(
         }
         match fs.set_attrs(p, mode, mtime) {
             Ok(()) => {}
-            Err(e @ FsError::Disconnected(_)) => return Err(e),
+            Err(e @ (FsError::Disconnected(_) | FsError::NotFound)) => return Err(e),
             Err(e) => warnings.push(match mode {
                 None => tr!(cp_time_not_set, e),
                 Some(_) => tr!(cp_mode_not_set, e),
             }),
         }
     }
-    Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
+    Ok(joined(warnings))
 }
 
 struct Job<'a, 'c> {
@@ -333,14 +348,28 @@ struct Job<'a, 'c> {
 }
 
 impl Job<'_, '_> {
-    /// Fails if the source was cut short while it was read: what was copied is then
-    /// a mix. A source that grew is fine, and so is a size of 0, which can also mean
-    /// that the size is unknown.
-    fn check_length(&mut self, copied: u64) -> Result<(), FsError> {
-        if copied < self.source.size && copied != self.src.stat(self.from)?.size {
+    /// To be called when everything is read. The warning is that the source is not the
+    /// one it was at the start: what was copied can be a mix. That is no error, or a
+    /// log that is being written to could never be copied.
+    fn check_source(&mut self) -> Result<(Option<Meta>, Option<String>), FsError> {
+        let now = match self.src.stat(self.from) {
+            Ok(meta) => Some(meta),
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let version = |m: &Meta| (m.size, m.mtime);
+        let same = now.as_ref().map(version) == Some(version(&self.source));
+        Ok((now, (!same).then(|| tr!(cp_source_changed).to_string())))
+    }
+
+    /// `check_source`, but fails if the source was cut short while it was read. A size
+    /// of 0 can also mean that the size is unknown.
+    fn check_length(&mut self, copied: u64) -> Result<Option<String>, FsError> {
+        let (now, warning) = self.check_source()?;
+        if copied < self.source.size && now.is_none_or(|now| now.size != copied) {
             return Err(source_changed());
         }
-        Ok(())
+        Ok(warning)
     }
 
     /// `old` is what has the name `to`: nothing, a broken link (`Some(None)`) or a
@@ -388,15 +417,15 @@ impl Job<'_, '_> {
         let mode = mode.map(|m| m & 0o777);
         let mtime = self.source.mtime;
         let ready = copied.and_then(|copied| {
-            self.check_length(copied).map_err(Failure::source)?;
+            let changed = self.check_length(copied).map_err(Failure::source)?;
             let warning = apply_attrs(self.dst, &temp, mode, mtime).map_err(Failure::target)?;
             self.ctl.check().map_err(Failure::source)?;
             let special = special.then(|| tr!(cp_special_bits).to_string());
-            let warnings: Vec<String> = warning.into_iter().chain(special).collect();
-            Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
+            let warnings = changed.into_iter().chain(warning).chain(special);
+            Ok((copied, joined(warnings)))
         });
-        let warning = match ready {
-            Ok(warning) => warning,
+        let (size, warning) = match ready {
+            Ok(ready) => ready,
             Err(failure) => return Err(discard(self.dst, &temp, failure)),
         };
 
@@ -421,7 +450,10 @@ impl Job<'_, '_> {
             match self.dst.replace(&temp, to) {
                 Ok(true) => Ok(()),
                 Ok(false) => {
-                    if let Err(e) = remove_if_there(self.dst, to) {
+                    // Once the old file is gone, it is all there is.
+                    let removed = check_temporary(self.dst, &temp, size)
+                        .and_then(|()| remove_if_there(self.dst, to));
+                    if let Err(e) = removed {
                         return Err(discard(self.dst, &temp, Failure::target(e)));
                     }
                     old_removed = true;
@@ -433,10 +465,14 @@ impl Job<'_, '_> {
         match renamed {
             Ok(()) => Ok(Outcome::Done { warning }),
             // Now the temporary is the only copy at the target.
-            Err(error) if old_removed => Err(CopyError {
-                error,
-                leftover: Some(temp),
-            }),
+            Err(error) if old_removed => {
+                let lost = !matches!(error, FsError::Disconnected(_))
+                    && self.dst.lstat(&temp) == Err(FsError::NotFound);
+                Err(CopyError {
+                    error,
+                    leftover: (!lost).then_some(temp),
+                })
+            }
             Err(e) => Err(discard(self.dst, &temp, Failure::target(e))),
         }
     }
@@ -479,12 +515,19 @@ impl Job<'_, '_> {
         let least = self.source.size;
         transfer(&mut reader, writer, &mut self.ctl, least).map_err(|f| f.error)?;
         drop(reader);
+        // The data is already in place: nothing is an error any more.
         let warning = match apply_attrs(self.dst, to, None, self.source.mtime) {
             Ok(warning) => warning,
-            // The data is already in place.
             Err(e) => Some(tr!(cp_time_not_set, e)),
         };
-        Ok(Outcome::Done { warning })
+        // After that, because both may be the same file.
+        let changed = match self.check_source() {
+            Ok((_, changed)) => changed,
+            Err(e) => Some(e.to_string()),
+        };
+        Ok(Outcome::Done {
+            warning: joined(changed.into_iter().chain(warning)),
+        })
     }
 }
 
@@ -1109,6 +1152,80 @@ mod tests {
         assert!(get(&leftover) == s.data);
     }
 
+    /// Removes the temporary file, whatever its name is.
+    fn remove_temporaries(folder: &FsPath) {
+        for e in LocalFs.list(folder).unwrap() {
+            if e.name.ends_with(b".part") {
+                LocalFs.remove(&folder.join(&e.name)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn vanished_temporary_keeps_old_file() {
+        for no_atomic_replace in [true, false] {
+            // While its data is written.
+            let mut s = setup_old();
+            s.dst.faults().no_atomic_replace = no_atomic_replace;
+            let folder = s.folder.clone();
+            let outcome = s.copy_with(How::Replace(None), &AtomicBool::new(false), |_| {
+                remove_temporaries(&folder);
+            });
+            assert_eq!(outcome, failed(FsError::NotFound));
+            s.assert_untouched();
+            // At the last moment.
+            let mut s = setup_old();
+            s.dst.faults().no_atomic_replace = no_atomic_replace;
+            s.dst.faults().before_replace = Some(Box::new(|temp| LocalFs.remove(temp).unwrap()));
+            assert_eq!(s.copy(How::Replace(None)), failed(FsError::NotFound));
+            s.assert_untouched();
+        }
+        // Without an old file.
+        let mut s = setup();
+        let folder = s.folder.clone();
+        let outcome = s.copy_with(How::Ask, &AtomicBool::new(false), |_| {
+            remove_temporaries(&folder);
+        });
+        assert_eq!(outcome, failed(FsError::NotFound));
+        assert!(s.names().is_empty());
+    }
+
+    #[test]
+    fn changed_temporary_keeps_old_file() {
+        let shorten = |temp: &FsPath| {
+            let file = std::fs::OpenOptions::new().write(true).open(os(temp));
+            file.unwrap().set_len(299_999).unwrap();
+        };
+        let turn_into_a_link = |temp: &FsPath| {
+            LocalFs.remove(temp).unwrap();
+            symlink(temp, temp);
+        };
+        let changes: [fn(&FsPath); 2] = [shorten, turn_into_a_link];
+        for change in changes {
+            let mut s = setup_old();
+            *s.dst.faults() = Faults {
+                no_atomic_replace: true,
+                before_replace: Some(Box::new(change)),
+                ..Faults::default()
+            };
+            assert_eq!(message(s.copy(How::Replace(None))), tr!(cp_temp_changed));
+            s.assert_untouched();
+        }
+    }
+
+    /// The old file is gone by then, but there is nothing to tell about either.
+    #[test]
+    fn leftover_that_does_not_exist_is_not_named() {
+        let mut s = setup_old();
+        let folder = s.folder.clone();
+        *s.dst.faults() = Faults {
+            no_atomic_replace: true,
+            before_rename: Some(Box::new(move || remove_temporaries(&folder))),
+            ..Faults::default()
+        };
+        assert_eq!(s.copy(How::Replace(None)), failed(FsError::NotFound));
+    }
+
     #[test]
     fn failed_rename_keeps_old_file() {
         for how in [How::Ask, How::Replace(None)] {
@@ -1263,15 +1380,14 @@ mod tests {
         s.assert_untouched();
         // This is all of the shorter file.
         let mut s = setup_old();
-        assert_eq!(
-            copy_resizing(&mut s, How::Replace(None), 2 * block, 2 * block),
-            DONE
-        );
+        let outcome = copy_resizing(&mut s, How::Replace(None), 2 * block, 2 * block);
+        assert_eq!(warning(outcome), tr!(cp_source_changed));
         assert!(get(&s.to) == s.data[..2 * BLOCK]);
         // A log that is being written to.
         for how in [How::Replace(None), How::InPlace(None)] {
             let mut s = setup_old();
-            assert_eq!(copy_resizing(&mut s, how, 2 * block, 400_000), DONE);
+            let outcome = copy_resizing(&mut s, how, 2 * block, 400_000);
+            assert_eq!(warning(outcome), tr!(cp_source_changed));
             assert_eq!(get(&s.to).len(), 400_000);
         }
         // In place it is always an error, and the old tail stays.
@@ -1280,6 +1396,43 @@ mod tests {
             put(&s.to, &[1; 500_000], 0o640);
             message(copy_resizing(&mut s, How::InPlace(None), 2 * block, len));
             assert_eq!(get(&s.to).len(), 500_000);
+        }
+    }
+
+    #[test]
+    fn source_rewritten_during_the_copy() {
+        let size = 300_000;
+        for how in [How::Ask, How::Replace(None), How::InPlace(None)] {
+            // The time stays in the second one, the size in the first.
+            for (len, mtime) in [(size, 1_600_000_000), (size + 7, 1_500_000_000)] {
+                let mut s = match how {
+                    How::Ask => setup(),
+                    _ => setup_old(),
+                };
+                let from = s.from.clone();
+                let mut first = true;
+                let outcome = s.copy_with(how.clone(), &AtomicBool::new(false), |_| {
+                    if std::mem::replace(&mut first, false) {
+                        rewrite(&from, &vec![b'n'; len], mtime);
+                    }
+                });
+                assert_eq!(warning(outcome), tr!(cp_source_changed));
+                assert_eq!(s.names(), [b"target".to_vec()]);
+                assert_eq!(get(&s.to).len(), len);
+            }
+        }
+    }
+
+    #[test]
+    fn source_removed_during_the_copy() {
+        for how in [How::Replace(None), How::InPlace(None)] {
+            let mut s = setup_old();
+            let from = s.from.clone();
+            let outcome = s.copy_with(how, &AtomicBool::new(false), |_| {
+                let _ = LocalFs.remove(&from);
+            });
+            assert_eq!(warning(outcome), tr!(cp_source_changed));
+            s.assert_copied();
         }
     }
 

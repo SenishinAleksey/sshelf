@@ -404,6 +404,7 @@ keys! {
     cp_not_a_file,
     cp_not_a_folder,
     cp_source_changed,
+    cp_temp_changed,
     cp_target_broken,
     cp_target_link,
     cp_target_not_a_file,

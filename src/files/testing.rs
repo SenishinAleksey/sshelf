@@ -47,6 +47,8 @@ pub struct Faults {
     /// programs do at that moment. Must not use this filesystem.
     pub before_reader: Option<Box<dyn FnMut() + Send>>,
     pub before_rename: Option<Box<dyn FnMut() + Send>>,
+    /// The same with the first path that `replace` is given.
+    pub before_replace: Option<Hook>,
     /// Called before a folder is listed and after a file is removed. Must not use
     /// this filesystem.
     pub before_list: Option<Hook>,
@@ -250,7 +252,10 @@ impl Fs for FaultyFs {
     }
 
     fn replace(&mut self, from: &FsPath, to: &FsPath) -> Result<bool, FsError> {
-        let faults = self.enter()?;
+        let mut faults = self.enter()?;
+        if let Some(hook) = &mut faults.before_replace {
+            hook(from);
+        }
         if faults.no_atomic_replace {
             return Ok(false);
         }
